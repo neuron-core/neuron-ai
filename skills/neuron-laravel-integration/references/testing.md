@@ -536,7 +536,7 @@ class BackgroundRunTest extends TestCase
 
 ## Stop
 
-`FakeAIProvider` replaces the provider and, with it, the Stop client: a faked turn never stops. The flag itself is plain cache state (the stop endpoint raises it, a new turn clears it). A real stop needs the provider's own stream: override the agent's `transport()` in a test subclass that replays an Anthropic answer, one SSE event per line read, so the flag is checked between words.
+`FakeAIProvider` replaces the provider and, with it, the Stop client: a faked turn never stops. The flag itself is plain cache state (the stop endpoint raises it, a new turn clears it). A real stop needs the provider's own stream: override the agent's `transport()` in a test subclass that replays an Anthropic answer, one SSE event per line read, so the flag is checked between words. The tests that use it name Anthropic in `neuron.provider`, whatever `NEURON_PROVIDER` the developer's `.env` sets.
 
 ```php
 namespace Tests\Support;
@@ -678,7 +678,7 @@ class StopTest extends TestCase
 
     public function test_the_provider_comes_from_config_behind_a_stoppable_client(): void
     {
-        config(['services.anthropic.key' => 'sk-test', 'services.anthropic.model' => 'claude-test']);
+        config(['neuron.provider' => 'anthropic', 'neuron.providers.anthropic.key' => 'sk-test', 'neuron.providers.anthropic.model' => 'claude-test']);
 
         $provider = $this->app->make(SupportAgent::class)->for('user-1-t2')->getProvider();
 
@@ -687,9 +687,18 @@ class StopTest extends TestCase
         $this->assertInstanceOf(StoppableHttpClient::class, (fn () => $this->httpClient)->call($provider));
     }
 
+    public function test_every_conversation_gets_a_provider_of_its_own(): void
+    {
+        config(['neuron.provider' => 'anthropic', 'neuron.providers.anthropic.key' => 'sk-test']);
+        $agent = $this->app->make(SupportAgent::class);
+
+        // A shared provider would carry the Stop client of whichever conversation attached one last.
+        $this->assertNotSame($agent->for('user-1-t2')->getProvider(), $agent->for('user-1-t3')->getProvider());
+    }
+
     public function test_stop_ends_the_streamed_answer_and_keeps_its_text(): void
     {
-        config(['services.anthropic.key' => 'test-key']);
+        config(['neuron.provider' => 'anthropic', 'neuron.providers.anthropic.key' => 'test-key']);
         $user = User::factory()->create();
         $threadId = "user-{$user->id}-t3";
         ScriptedStreamSupportAgent::$words = ['Once', ' upon', ' a', ' time'];
@@ -708,7 +717,7 @@ class StopTest extends TestCase
 
     public function test_a_queued_turn_stopped_before_its_first_word_stays_stopped_on_retry(): void
     {
-        config(['services.anthropic.key' => 'test-key']);
+        config(['neuron.provider' => 'anthropic', 'neuron.providers.anthropic.key' => 'test-key']);
         $user = User::factory()->create();
         $threadId = "user-{$user->id}-t4";
         ScriptedStreamSupportAgent::$words = ['Once', ' upon', ' a', ' time'];
@@ -744,7 +753,7 @@ class StopTest extends TestCase
 
     public function test_a_json_message_after_a_stopped_turn_clears_the_flag_first(): void
     {
-        config(['services.anthropic.key' => 'test-key']);
+        config(['neuron.provider' => 'anthropic', 'neuron.providers.anthropic.key' => 'test-key']);
         $user = User::factory()->create();
         $threadId = "user-{$user->id}-t5";
         ScriptedStreamSupportAgent::$words = ['Once', ' upon', ' a', ' time'];

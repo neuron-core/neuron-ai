@@ -8,7 +8,7 @@ The page posts the turn. The endpoint makes a ticket for a new IQ stream, queues
 composer require neuron-core/iq-stream-php
 ```
 
-The keys go in `config/services.php` with the others:
+The keys go in `config/services.php`:
 
 ```php
 'iq_stream' => [

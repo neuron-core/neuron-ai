@@ -23,7 +23,8 @@ use function trim;
 use const DIRECTORY_SEPARATOR;
 
 /**
- * Requires pdftotext php extension.
+ * Requires symfony/process and the pdftotext and pdfinfo binaries from
+ * poppler-utils: pdftotext extracts the text, pdfinfo counts the pages.
  *
  * https://en.wikipedia.org/wiki/Pdftotext
  */

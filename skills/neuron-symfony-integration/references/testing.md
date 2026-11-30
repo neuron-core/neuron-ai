@@ -451,7 +451,7 @@ A trailing tool message is queued as a `ResumeSupportAgent` carrying the suspend
 
 ## Stop
 
-`FakeAIProvider` replaces the provider together with its Stop client, so a faked turn never stops. The flag is testable through the endpoints (the Stop endpoint's 204, `raised()`, the next turn clearing it); a real stop needs the real provider over a scripted transport. The agent's `transport()` hook is the seam:
+`FakeAIProvider` replaces the provider together with its Stop client, so a faked turn never stops. The flag is testable through the endpoints (the Stop endpoint's 204, `raised()`, the next turn clearing it); a real stop needs the real provider over a scripted transport. The agent's `transport()` hook is the seam, and the provider is the one `.env` names (Anthropic: the suite never reads `.env.local`, where a laptop switches to Ollama):
 
 ```php
 namespace App\Tests\Support;
@@ -572,6 +572,14 @@ class StopTest extends ChatTestCase
         $this->assertSame('Once upon', $answer->getContent());
         $this->assertSame('stopped', $answer->stopReason());
         $this->assertTrue(static::getContainer()->get(StopSignal::class)->raised($threadId), 'The flag stays raised until the next turn.');
+    }
+
+    public function test_every_conversation_gets_a_provider_of_its_own(): void
+    {
+        $agent = static::getContainer()->get(SupportAgent::class);
+
+        // A shared provider service would carry the Stop client of whichever conversation attached one last.
+        $this->assertNotSame($agent->for('user-1-t1')->getProvider(), $agent->for('user-1-t2')->getProvider());
     }
 }
 ```

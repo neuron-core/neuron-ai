@@ -1,6 +1,6 @@
 ---
 name: neuron-laravel-integration
-description: Integrate Neuron AI agents into a Laravel 13 app the framework-native way — setup checklist (App\Neuron layout, config/services.php keys, one migration, NeuronServiceProvider, bootstrap/app.php exception mapping, neuron:evaluate), container-built agents bound per thread with for(), thread authorization, JSON and AG-UI, CopilotKit or Vercel streaming, conversation reload, queued jobs through Reverb, a Mercure hub, a Redis SSE relay or an IQ streaming server, failed-turn recovery, a Stop button, evaluations and tests. Use this skill whenever the user mentions Neuron AI in a Laravel app, an AI chat or assistant in a Laravel project, streaming an agent from a controller, CopilotKit or useChat with a Laravel backend, an agent in a queue job, Reverb, Mercure, an IQ streaming server, reloading a conversation, stopping a generation, or testing or evaluating a Laravel agent. Also trigger for NeuronServiceProvider, EloquentMessageStore, DatabasePersistence, RunInFlightException, retry_after, RedisChannelReader, MercureChannel, IQStreamChannel, IQClient, StoppableHttpClient, FakeAIProvider, or config:cache and API keys.
+description: Integrate Neuron AI agents into a Laravel 13 app the framework-native way — setup checklist (App\Neuron layout, config/neuron.php and an AIProviderManager that switches providers per environment, one migration, NeuronServiceProvider, bootstrap/app.php exception mapping, neuron:evaluate), container-built agents bound per thread with for(), thread authorization, JSON and AG-UI, CopilotKit or Vercel streaming, conversation reload, queued jobs through Reverb, a Mercure hub, a Redis SSE relay or an IQ streaming server, failed-turn recovery, a Stop button, evaluations and tests. Use this skill whenever the user mentions Neuron AI in a Laravel app, an AI chat or assistant in a Laravel project, a different AI provider per environment (Ollama locally, a hosted vendor in production), streaming an agent from a controller, CopilotKit or useChat with a Laravel backend, an agent in a queue job, Reverb, Mercure, an IQ streaming server, reloading a conversation, stopping a generation, or testing or evaluating a Laravel agent. Also trigger for NeuronServiceProvider, AIProviderManager, AIProvider::driver(), NEURON_PROVIDER, EloquentMessageStore, DatabasePersistence, RunInFlightException, retry_after, RedisChannelReader, MercureChannel, IQStreamChannel, IQClient, StoppableHttpClient, FakeAIProvider, or config:cache and API keys.
 ---
 
 # Neuron AI Laravel Integration
@@ -16,8 +16,9 @@ This skill wires Neuron agents into a Laravel 13 application: the foundations ev
 | `MessageStoreInterface` → `EloquentMessageStore` | `NeuronServiceProvider` | `singleton`: holds a model class and resolves its connection on every call |
 | `PersistenceInterface` → `DatabasePersistence` | `NeuronServiceProvider` | `bind`: keeps the PDO it was given, so every resolution takes Laravel's current one |
 | `WorkflowEngine` | autowired, no binding | per resolution: reads runs without building an agent |
+| `AIProviderManager`, behind the `AIProvider` facade | `NeuronServiceProvider` | `singleton`: keeps the drivers added with `extend()`; `driver()` builds a new provider on every call |
 | `SupportAgent` | `app/Neuron/Agents` | transient: resolved per request or job, then bound with `for()` |
-| Provider, tools, instructions | the agent's hooks | built again for every execution segment |
+| Provider (from the manager), tools, instructions | the agent's hooks | built again for every execution segment |
 | Stream adapter, channel, browser tools | the `for()` copy | one request; adapter and channel factories run once per segment |
 | Thread ID | minted by the server, checked by a FormRequest | the conversation |
 | Run ID of a queued turn | minted by the controller (a continuation reuses the suspended run's), serialized with the job | every delivery of that job |
@@ -31,7 +32,7 @@ Rules that decide correctness:
 
 ## Setup: the Foundations
 
-When the app has no Neuron integration yet, lay these foundations before building the feature the user asked for, in this order, and skip each one that already exists. Check first: in an integrated app `grep -rlsE 'NeuronServiceProvider|workflow_store|RunInFlightException|neuron:evaluate' bootstrap/app.php bootstrap/providers.php database/migrations app/Console` lists `bootstrap/app.php`, `bootstrap/providers.php`, the migration and the command (in a fresh app, nothing), `app/Neuron` holds the agents and `config/services.php` their provider's key.
+When the app has no Neuron integration yet, lay these foundations before building the feature the user asked for, in this order, and skip each one that already exists. Check first: in an integrated app `grep -rlsE 'NeuronServiceProvider|workflow_store|RunInFlightException|neuron:evaluate' bootstrap/app.php bootstrap/providers.php database/migrations app/Console` lists `bootstrap/app.php`, `bootstrap/providers.php`, the migration and the command (in a fresh app, nothing), `app/Neuron` holds the agents and `AIProviderManager`, and `config/neuron.php` the providers.
 
 **1. Install.** `spatie/fork` lets evaluations run items in parallel; without it `--concurrency` runs sequentially. It needs `ext-pcntl` and `ext-sockets`, and Neuron forks only when `ext-posix` is loaded too. A `--dev` install is enough for evaluations; queue workers that use `parallelToolCalls()` need it without `--dev`, or their tool calls run one after another.
 
@@ -40,7 +41,7 @@ composer require neuron-core/neuron-ai
 composer require --dev spatie/fork
 ```
 
-**2. Layout and generators.** Neuron classes live under `App\Neuron`: `Agents`, `Tools`, `Workflows`, `Nodes`, `Middleware`, `Channels`, `Evaluators`, and framework glue such as `App\Neuron\LaravelEventDispatcher` at the root. Framework-owned classes stay where Laravel puts them: `app/Providers`, `app/Http/Controllers`, `app/Http/Requests`, `app/Jobs`, `app/Console/Commands`, `app/Models`, `database/migrations`.
+**2. Layout and generators.** Neuron classes live under `App\Neuron`: `Agents`, `Tools`, `Workflows`, `Nodes`, `Middleware`, `Channels`, `Evaluators`, and framework glue such as `App\Neuron\AIProviderManager` and `App\Neuron\LaravelEventDispatcher` at the root. Framework-owned classes stay where Laravel puts them: `app/Providers`, `app/Http/Controllers`, `app/Http/Requests`, `app/Jobs`, `app/Console/Commands`, `app/Models`, `database/migrations`, and the `AIProvider` facade in `app/Facades`.
 
 ```bash
 vendor/bin/neuron make:agent 'App\Neuron\Agents\SupportAgent'   # the full class name: a bare name lands in app/
@@ -51,14 +52,106 @@ php artisan make:model ChatMessage
 php artisan make:command NeuronEvaluate                         # app/Console/Commands is discovered automatically
 ```
 
-**3. Keys.** They go in `config/services.php`, read from the environment there and nowhere else; agents read `config('services.anthropic.key')`.
+**3. Providers.** One switch picks the provider of every agent, so a laptop runs Ollama and production a hosted vendor, from the same code. Keys, models and the switch live in `config/neuron.php`, read from the environment there and nowhere else:
 
 ```php
-'anthropic' => [
-    'key' => env('ANTHROPIC_API_KEY'),
-    'model' => env('ANTHROPIC_MODEL', 'claude-sonnet-4-6'),
-],
+// config/neuron.php
+return [
+
+    // The provider of every agent that names none: anthropic in production, ollama on a laptop.
+    'provider' => env('NEURON_PROVIDER', 'anthropic'),
+
+    'providers' => [
+
+        'anthropic' => [
+            'key' => env('ANTHROPIC_API_KEY'),
+            'model' => env('ANTHROPIC_MODEL', 'claude-sonnet-4-6'),
+        ],
+
+        'ollama' => [
+            'url' => env('OLLAMA_URL', 'http://localhost:11434/api'),
+            // A model with tool support: `ollama show <model>` lists "tools" under Capabilities.
+            'model' => env('OLLAMA_MODEL', 'qwen2.5:1.5b'),
+            // Ollama's own default is small, and it drops the oldest messages past it without an error.
+            'num_ctx' => (int) env('OLLAMA_NUM_CTX', 16384),
+        ],
+
+    ],
+
+];
 ```
+
+The developer's local `.env` sets `NEURON_PROVIDER=ollama`; production leaves it out. A Laravel `Manager` builds the providers, with one change from Laravel's own managers: it never caches them.
+
+```php
+namespace App\Neuron;
+
+use Illuminate\Support\Manager;
+use NeuronAI\Providers\AIProviderInterface;
+use NeuronAI\Providers\Anthropic\Anthropic;
+use NeuronAI\Providers\Ollama\Ollama;
+
+class AIProviderManager extends Manager
+{
+    /**
+     * A new provider on every call, unlike Laravel's other managers: each agent attaches
+     * its own Stop client to it, and a shared instance would carry another thread's.
+     */
+    public function driver($driver = null): AIProviderInterface
+    {
+        return $this->createDriver($driver ?? $this->getDefaultDriver());
+    }
+
+    public function getDefaultDriver(): string
+    {
+        return $this->config->get('neuron.provider');
+    }
+
+    protected function createAnthropicDriver(): AIProviderInterface
+    {
+        return new Anthropic(
+            key: $this->config->get('neuron.providers.anthropic.key'),
+            model: $this->config->get('neuron.providers.anthropic.model'),
+        );
+    }
+
+    protected function createOllamaDriver(): AIProviderInterface
+    {
+        return new Ollama(
+            url: $this->config->get('neuron.providers.ollama.url'),
+            model: $this->config->get('neuron.providers.ollama.model'),
+            parameters: ['options' => ['num_ctx' => $this->config->get('neuron.providers.ollama.num_ctx')]],
+        );
+    }
+}
+```
+
+```php
+namespace App\Facades;
+
+use App\Neuron\AIProviderManager;
+use Illuminate\Support\Facades\Facade;
+use NeuronAI\Providers\AIProviderInterface;
+
+/**
+ * @method static AIProviderInterface driver(string|null $driver = null)
+ * @method static AIProviderManager extend(string $driver, \Closure $callback)
+ */
+class AIProvider extends Facade
+{
+    protected static function getFacadeAccessor(): string
+    {
+        return AIProviderManager::class;
+    }
+}
+```
+
+- **`driver()` builds a new provider on every call.** `Cache::store()` and `Storage::disk()` hand every caller the same instance; here each agent attaches its own Stop client to the provider it gets, and a shared one keeps whichever client was attached last. With Laravel's caching `driver()`, an agent whose tool ran a second agent ignored Stop for the rest of its answer; with this one it stopped at the next word. The manager itself is a singleton (step 5), which keeps the drivers added with `extend()`.
+- **Another vendor** is one more `create{Name}Driver()` method and config entry (`driver('zai')` calls `createZaiDriver()`), or `AIProvider::extend('zai', fn (Application $app) => new ZAI(...))` in a service provider's `boot()`. Constructor arguments per vendor: **neuron-agent** (`references/providers.md`).
+- **The default is the production provider**, so a server without `NEURON_PROVIDER` never points at a laptop's Ollama.
+- **The rest of the skill runs unchanged on Ollama.** With Ollama 0.40 and `qwen2.5:1.5b`, the order lookup, the refund approval, the AG-UI stream and Stop went through the same endpoints as with Anthropic.
+- **Ollama answers only from the last `num_ctx` tokens** (4096 by default in Ollama 0.40 on a machine without a GPU) and drops the oldest messages past them without an error. Neuron cannot see the cut: it measures the conversation by the tokens the provider reports, and Ollama reports only what it kept. At 4096, an agent asked for a code the user gave two turns earlier, in a conversation of about 8,000 tokens, no longer knew it, and the turn reported 246 input tokens; at 16384 it answered with the code. Raise `OLLAMA_NUM_CTX` for longer local conversations; memory grows with it.
+- **The local model must support tool calling**: otherwise every turn of an agent with tools fails with `HttpException` "HTTP 400 … does not support tools", a 500.
 
 **4. Tables.** One migration creates both tables, `chat_messages` for the conversation and `workflow_store` for the durable runs, with columns that branch on the driver: thread and message IDs are `binary()` (VARBINARY) on MySQL and MariaDB, whose collations would let `user-1-CaseTest` and `user-1-casetest` share a history, and `string()` elsewhere; the `ascii_bin` identifiers of `workflow_store` exist only on MySQL and MariaDB (PostgreSQL refuses the collation). `App\Models\ChatMessage` makes `thread_id`, `message_id`, `role`, `content` and `meta` fillable and casts `content` and `meta` to `array`. Read [references/database.md](references/database.md) when writing the migration and the model: it has both, ran unchanged on SQLite, MySQL 8.4, MariaDB 11.7 and PostgreSQL 17, and lists what each column must be. Keep the MySQL connection's `'strict' => true` (Laravel's default): without strict mode `DatabasePersistence` refuses to write with a `PersistenceException`.
 
@@ -68,6 +161,7 @@ php artisan make:command NeuronEvaluate                         # app/Console/Co
 namespace App\Providers;
 
 use App\Models\ChatMessage;
+use App\Neuron\AIProviderManager;
 use Illuminate\Support\Facades\DB;
 use Illuminate\Support\ServiceProvider;
 use NeuronAI\Chat\History\EloquentMessageStore;
@@ -84,6 +178,9 @@ class NeuronServiceProvider extends ServiceProvider
 
         // It keeps the PDO it was given, so every resolution takes the current one (reconnects replace it).
         $this->app->bind(PersistenceInterface::class, fn (): PersistenceInterface => new DatabasePersistence(DB::connection()->getPdo()));
+
+        // One manager keeps the drivers added with extend(); the providers it builds are never shared.
+        $this->app->singleton(AIProviderManager::class);
     }
 }
 ```
@@ -153,11 +250,12 @@ use NeuronAI\Exceptions\WorkflowException;
 
 ## The Agent
 
-Replace the generated body: the stub reads the key and the model from `$_ENV`. Stores arrive through the constructor, the provider is built from config in its hook.
+Replace the generated body: the stub reads the key and the model from `$_ENV`. Stores arrive through the constructor, the provider comes from the manager (Setup, step 3) in its hook.
 
 ```php
 namespace App\Neuron\Agents;
 
+use App\Facades\AIProvider;
 use App\Neuron\Tools\LookupOrder;
 use App\Neuron\Tools\RefundOrder;
 use Illuminate\Support\Facades\Cache;
@@ -170,7 +268,6 @@ use NeuronAI\HttpClient\Curl\CurlHttpClient;
 use NeuronAI\HttpClient\HttpClientInterface;
 use NeuronAI\HttpClient\StoppableHttpClient;
 use NeuronAI\Providers\AIProviderInterface;
-use NeuronAI\Providers\Anthropic\Anthropic;
 use NeuronAI\Tools\FrontendTool;
 use NeuronAI\Tools\ToolInterface;
 use NeuronAI\Workflow\Executor\ExecutionRequest;
@@ -188,15 +285,11 @@ class SupportAgent extends Agent
 
     protected function provider(): AIProviderInterface
     {
-        return new Anthropic(
-            key: config('services.anthropic.key'),
-            model: config('services.anthropic.model'),
-            // The Stop button raises this flag; the provider asks before every streamed event.
-            httpClient: new StoppableHttpClient(
-                client: $this->transport(),
-                shouldStop: fn (): bool => Cache::get(self::stopKey($this->getThreadId()), false),
-            ),
-        );
+        // The Stop button raises this flag; the provider asks before every streamed event.
+        return AIProvider::driver()->setHttpClient(new StoppableHttpClient(
+            client: $this->transport(),
+            shouldStop: fn (): bool => Cache::get(self::stopKey($this->getThreadId()), false),
+        ));
     }
 
     /** The provider's HTTP client: a test subclass replaces it to script a streamed answer. */
@@ -277,7 +370,7 @@ class SupportAgent extends Agent
 
 - **Always call `parent::__construct()`.** Promoted properties must not reuse Agent property names: a fatal error when the types differ (`$messageStore`, `$persistence`, `$channel`: "Type of …::$messageStore must be ?…MessageStoreInterface (as in class NeuronAI\Agent\Agent)"), a silent override when they match (a promoted `$provider` bypasses the `provider()` hook, and with it the Stop client).
 - **`recoverFailedTurn()` finishes a failed turn before the next one.** Without it, the next `chat()` or `stream()` closes a turn that failed after it stored its question (the client disconnected or the provider failed after a tool step): the history keeps the tool calls and results the turn recorded, and the model is told its previous answer was interrupted. Every endpoint that starts a turn calls it first, on a copy with no stream adapter or channel: an adapter factory returns the same instance for every segment, and the relay reads only the first one. The failed turn's answer lands in history before the new question; if finishing it fails again, so does the new message, until `resetConversation()` clears the thread. It finishes a turn that stored nothing too (a provider error at the first inference, a Stop before the first word): a user who sends the same question again gets it answered twice. It only sees failed runs: a request killed outright (SIGKILL, OOM, `request_terminate_timeout`) leaves its run `running`, and once its lease expires the next message supersedes it and closes the turn instead. To change what the closing says: **neuron-agent** ("Failed turns, pending approvals, and the lease").
-- **Each agent owns its provider.** Do not bind `AIProviderInterface` globally: the hook builds a fresh provider per segment, knows the thread ID the Stop flag needs, and lets each agent pick its model. Other vendors and client options: **neuron-agent** (`references/providers.md`).
+- **Each agent builds its own provider.** The hook asks the manager for a new one every segment and attaches the Stop client, which only the agent can build: it needs the thread ID. `AIProvider::driver()` is the environment's provider; an agent that must run on one vendor everywhere names it, `AIProvider::driver('anthropic')`. Do not bind `AIProviderInterface` in the container: a promoted `protected AIProviderInterface $provider` would then be autowired into the Agent's own property, and the hook with its Stop client would never run. Vendors and client options: **neuron-agent** (`references/providers.md`).
 - **Tools take identity from the thread, never from `auth()`**: the same agent runs in queue workers, where there is no user. `customerId()` refuses a thread that names no customer: an evaluation `Conversation` names its own threads (`eval_<uuid>`), and splitting one on `-` would read a customer ID out of the UUID. `LookupOrder` and `RefundOrder` (`lookup_order` and `refund_order`, an integer `order_id`, the customer in the constructor, `approvalPolicy()` on the refund) are in [references/tools.md](references/tools.md); the tests and datasets rely on those names. Writing tools and declaring approval risk: **neuron-tool** and **neuron-tool-approval**.
 - **The frontend-tool check is the app's policy.** Without it a browser tool named like a backend tool fails the run with a `ToolException` (a 500) and records it as failed. If `tools()` returns toolkits, compare the names of their `tools()`.
 
@@ -657,6 +750,7 @@ Evaluators are Neuron classes: `App\Neuron\Evaluators` in `app/Neuron/Evaluators
 - **The in-memory stores stay with this evaluator.** The agent is transient, so the setters change only the instance the container built for this evaluator and the copies made from it; `app(SupportAgent::class)` still returns the Eloquent store and database persistence everywhere else.
 - **Forked items need the in-memory persistence too.** The container's `DatabasePersistence` keeps the PDO of the process that built it, which the child hooks cannot replace: kept on an evaluator's agent, every item failed under `--concurrency=4` ("MySQL server has gone away") and the parent's connection answered wrong afterwards.
 - **The tools still use the database.** Approving a refund in an evaluation refunds that order. Select a dedicated database with Laravel's `--env`: `php artisan neuron:evaluate --env=evaluation` reads `.env.evaluation`, and the command refuses to run when it was not loaded (Setup, step 7). Rebuild that database before every run, CI included, with an `EvaluationSeeder` that creates the customer and the orders the datasets name: `php artisan migrate:fresh --seed --seeder=EvaluationSeeder --env=evaluation` ([references/evaluation.md](references/evaluation.md), "The evaluation database").
+- **Evaluate the provider you deploy.** `.env.evaluation` replaces `.env` instead of adding to it, and usually starts as a copy of it: set `NEURON_PROVIDER` there to the production provider, with its key, or the scores measure the laptop's Ollama model instead of what users get.
 - **Multi-turn conversations** (`Conversation::make($this->agent)->withTurns(...)->withApprovals(...)->run()`) bind their own copies of the agent to `eval_<uuid>` threads. The copies share the in-memory stores, but no customer can be read from those threads: pin the tools in the constructor with `->setTools([LookupOrder::make(1), RefundOrder::make(1)])` for the customer the evaluation database is seeded with.
 
 ```bash
@@ -700,13 +794,17 @@ Script tool calls with `new ToolCallMessage(null, [ToolCall::make(name: 'refund_
 - **Jobs:** bind a `ChannelFactory` that returns one `FakeChannel`, then `RunSupportAgent::dispatchSync(...)` and `$channel->assertCompleted()`. `$this->app->call([$job, 'handle'])` twice replays a redelivery. `Queue::fake()` plus `Queue::assertPushed()` covers the endpoint alone; for the relay endpoint assert the 200 and the SSE header, never its `streamedContent()`: with the sync queue the job runs before the relay subscribes, and the relay waits for its timeout.
 - **Database:** `RefreshDatabase` works with `EloquentMessageStore` and `DatabasePersistence` on every driver: the persistence joins the test transaction through savepoints.
 - **HTTP fakes do not apply:** `Http::fake()` and `Http::preventStrayRequests()` never see the provider's calls, which use Neuron's own HTTP client. Fake the provider.
+- **A test that scripts one vendor's wire format names that vendor:** `config(['neuron.provider' => 'anthropic'])`. Tests read the developer's `.env`, so on a laptop with `NEURON_PROVIDER=ollama` the Ollama provider would parse the scripted Anthropic stream. `FakeAIProvider` tests need nothing: `setAiProvider()` skips the manager.
 - **Time:** leases and deadlines read `time()`; `travel()` and `Carbon::setTestNow()` do not move them.
 
 Read [references/testing.md](references/testing.md) for the complete tests: the approval round trip in JSON and over AG-UI, JSON errors for event-stream clients, a failed turn finished before the next one, reload and paging, the queued turn and the relay endpoint, redeliveries, refused and failed jobs, and a real Stop. Fakes and their assertions: **neuron-test**.
 
 ## Pitfalls
 
-- `env('ANTHROPIC_API_KEY')` in an agent → null after `config:cache`. Read `config('services.anthropic.key')`; never `$_ENV` or `getenv()`.
+- `env('ANTHROPIC_API_KEY')` in an agent or the manager → null after `config:cache`. Read `config('neuron.providers.anthropic.key')`; never `$_ENV` or `getenv()`.
+- A provider manager that keeps Laravel's caching `driver()` → every agent shares one provider, and the last agent to attach its Stop client wins: an agent whose tool ran a second agent ignored Stop. Override `driver()` to build a new one per call.
+- Ollama with its default context → past it the oldest messages are dropped without an error, and Neuron's trimming cannot see it. Set `num_ctx` in the Ollama entry.
+- A local model without tool support → every turn of an agent with tools fails with "HTTP 400 … does not support tools". Pick one whose `ollama show` lists `tools`.
 - `response()->eventStream()` → `event: update` lines and a `</stream>` frame. Use `response()->stream()` with a generator and `SSEEncoder`.
 - Unguarded `ob_flush()` → `ErrorException` when no output buffer is active (`php artisan serve` has one, FPM with `output_buffering=0` does not). Use the generator form or guard with `ob_get_level() > 0`.
 - Iterating the stream inside the callback without priming → refusals become `RUN_ERROR` under a 200. Call `$events->valid()` in the controller.

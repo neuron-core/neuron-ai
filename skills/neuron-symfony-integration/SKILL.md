@@ -1,6 +1,6 @@
 ---
 name: neuron-symfony-integration
-description: Integrate Neuron AI agents into a Symfony 8 app, from packages, env keys, a Doctrine migration for the Neuron tables and services.yaml wiring to a shared agent bound per request with for(), a thread voter, JSON and AG-UI (CopilotKit) or useChat streaming with StreamedResponse, reload with pending approvals, Messenger background runs relayed over Redis, Mercure or an IQ streaming server, a Stop button, observability, bin/console neuron:evaluate and WebTestCase tests. Use this skill whenever the user mentions Symfony together with Neuron, an AI assistant or chat in a Symfony app, streaming an agent from a Symfony controller, running an agent in Messenger or a worker, showing a conversation after a reload, a stop-generating button, or evaluating or testing agents in Symfony. Also trigger for SQLMessageStore or DatabasePersistence in services.yaml, AutowireServiceClosure, AsMessageHandler with ExecutionRequest::start, WorkerMessageFailedEvent, RedisChannelReader, MercureChannel, IQStreamChannel, IQClient, StoppableHttpClient, or KernelBrowser disableReboot.
+description: Integrate Neuron AI agents into a Symfony 8 app, from packages, env keys and a NEURON_PROVIDER switch between tagged provider services (Ollama locally, a hosted vendor in production), a Doctrine migration for the Neuron tables and services.yaml wiring to a shared agent bound per request with for(), a thread voter, JSON and AG-UI (CopilotKit) or useChat streaming with StreamedResponse, reload with pending approvals, Messenger background runs relayed over Redis, Mercure or an IQ streaming server, a Stop button, observability, bin/console neuron:evaluate and WebTestCase tests. Use this skill whenever the user mentions Symfony together with Neuron, an AI assistant or chat in a Symfony app, a different AI provider per environment, streaming an agent from a Symfony controller, running an agent in Messenger or a worker, showing a conversation after a reload, a stop-generating button, or evaluating or testing agents in Symfony. Also trigger for SQLMessageStore or DatabasePersistence in services.yaml, NEURON_PROVIDER, the neuron.provider tag, AutowireLocator, AutowireServiceClosure, AsMessageHandler with ExecutionRequest::start, WorkerMessageFailedEvent, RedisChannelReader, MercureChannel, IQStreamChannel, IQClient, StoppableHttpClient, or KernelBrowser disableReboot.
 ---
 
 # Neuron AI Symfony Integration
@@ -20,6 +20,7 @@ This skill wires Neuron into a Symfony 8 application: first the foundations ever
 | Tools, scoped to the thread's customer | Built by `tools()` on each copy | One copy |
 | `MessageStoreInterface`, `PersistenceInterface`, `neuron.pdo` | `config/packages/neuron.yaml` | `shared: false`: new per resolution, current PDO |
 | `WorkflowEngine` | Autowired, `shared: false` | Reads runs without building the agent |
+| `neuron.provider.*` services, tagged `neuron.provider` | `config/packages/neuron.yaml` | `shared: false`: a new provider on every `get()`, picked by `NEURON_PROVIDER` |
 | Provider wrapped in `StoppableHttpClient` | Agent `provider()` hook | Built for every execution segment |
 | Stop flags | Cache pool `neuron.stop_signals` | Raised by Stop, cleared by the next turn (5 minutes at most) |
 | Thread ownership | `ThreadVoter` + `#[IsGranted]` | Every Neuron route |
@@ -52,14 +53,18 @@ vendor/bin/neuron make:evaluators 'App\Neuron\Evaluators\SupportAgentEvaluator'
 
 Pass the fully qualified name: without it the class lands in `src/`. The generated `provider()` reads the key and the model from `$_ENV`; replace it as The Agent shows.
 
-### 3. Keys
+### 3. Keys and the provider switch
 
-Keys are env vars: a placeholder in `.env`, the real value in a real env var or `.env.local`, injected with `#[Autowire(env: 'ANTHROPIC_API_KEY')]` or `%env(ANTHROPIC_API_KEY)%`.
+Keys are env vars: a placeholder in `.env`, the real value in a real env var or `.env.local`, read by the provider services of step 5 with `%env(ANTHROPIC_API_KEY)%`. `NEURON_PROVIDER` names the provider every agent uses, so a laptop runs Ollama and production a hosted vendor, from the same code:
 
 ```dotenv
 ###> neuron ###
+NEURON_PROVIDER=anthropic
 ANTHROPIC_API_KEY=
 ANTHROPIC_MODEL=claude-sonnet-4-6
+OLLAMA_URL=http://localhost:11434/api
+OLLAMA_MODEL=qwen2.5:1.5b
+OLLAMA_NUM_CTX=16384
 REDIS_DSN=redis://127.0.0.1:6379
 MESSENGER_TRANSPORT_DSN=redis://127.0.0.1:6379/messages
 ###< neuron ###
@@ -67,6 +72,7 @@ MESSENGER_TRANSPORT_DSN=redis://127.0.0.1:6379/messages
 
 `MESSENGER_TRANSPORT_DSN` replaces the Messenger recipe's `doctrine://default?auto_setup=0`, which needs `symfony/doctrine-messenger` (without it `messenger:consume` stopped with `No transport supports Messenger DSN "doctrine://default"`). Give each worker its own consumer name (Background Runs).
 
+- **The switch goes in `.env.local`.** The developer's `.env.local` sets `NEURON_PROVIDER=ollama`; `.env` keeps the production provider, so a server without the variable never points at a laptop's Ollama. `bin/console` reads `.env.local`, the test suite does not (Symfony skips it when `APP_ENV=test`), and an exported variable wins over both.
 - The env value is read when the service is built, not when the container compiles: the same compiled container picked up a new `ANTHROPIC_API_KEY` after a restart, with no `cache:clear`.
 - Never read `$_ENV` or `getenv()` in app classes.
 - Dotenv skips a variable only when it is already in `$_SERVER` or `$_ENV`. PHP's built-in server with `variables_order=GPCS` puts real env vars in neither, so the `.env` placeholder won and the provider sent an empty key. Start it with `php -d variables_order=EGPCS -S …`, or keep local values in `.env.local`.
@@ -105,6 +111,27 @@ services:
     NeuronAI\Workflow\WorkflowEngine:
         shared: false
 
+    # One service per provider, named by its tag's key. Not shared: every get() builds
+    # a new provider, so each agent copy attaches its own Stop client.
+    neuron.provider.anthropic:
+        class: NeuronAI\Providers\Anthropic\Anthropic
+        arguments:
+            $key: '%env(ANTHROPIC_API_KEY)%'
+            $model: '%env(ANTHROPIC_MODEL)%'
+        shared: false
+        tags: [{ name: neuron.provider, key: anthropic }]
+
+    neuron.provider.ollama:
+        class: NeuronAI\Providers\Ollama\Ollama
+        arguments:
+            $url: '%env(OLLAMA_URL)%'
+            # A model with tool support: `ollama show <model>` lists "tools" under Capabilities.
+            $model: '%env(OLLAMA_MODEL)%'
+            # Ollama's own default is small, and it drops the oldest messages past it without an error.
+            $parameters: { options: { num_ctx: '%env(int:OLLAMA_NUM_CTX)%' } }
+        shared: false
+        tags: [{ name: neuron.provider, key: ollama }]
+
 framework:
     cache:
         pools:
@@ -133,6 +160,11 @@ doctrine:
 - Doctrine's PDO driver sets `ERRMODE_EXCEPTION`, which `DatabasePersistence` requires; `getNativeConnection()` is a PDO only with a `pdo_*` driver.
 - **Why `shared: false`.** In a worker on MySQL, after the server dropped the idle connection, stores built per message worked, while shared stores kept the dead PDO and failed every retry with `2006 MySQL server has gone away`. DBAL itself reconnects only when something closes the dropped connection: add Messenger's `doctrine_ping_connection` middleware (Background Runs).
 - Without the `schema_filter`, `doctrine:migrations:diff` and `doctrine:schema:update` proposed `DROP TABLE chat_messages` and `DROP TABLE workflow_store`.
+- **Provider services are `shared: false`.** Symfony shares a service by default, and each agent copy attaches its own Stop client to the provider it gets: with a shared provider service, an agent whose tool ran a second agent kept that agent's Stop client and ignored Stop for the rest of its answer; with `shared: false` it stopped at the next word.
+- **Another vendor** is one more service tagged `neuron.provider` with its own `key`; an agent that must run on one vendor everywhere asks the locator for it, `$this->providers->get('anthropic')`. Constructor arguments per vendor: **neuron-agent** (`references/providers.md`).
+- **Ollama answers only from the last `num_ctx` tokens** (4096 by default in Ollama 0.40 on a machine without a GPU) and drops the oldest messages past them without an error. Neuron cannot see the cut: it measures the conversation by the tokens the provider reports, and Ollama reports only what it kept. At 4096, an agent asked for a code the user gave two turns earlier, in a conversation of about 8,000 tokens, no longer knew it, and the turn reported 231 input tokens; at 16384 it answered with the code. Raise `OLLAMA_NUM_CTX` for longer local conversations; memory grows with it.
+- **The local model must support tool calling**: otherwise every turn of an agent with tools fails with `HttpException` "HTTP 400 … does not support tools", a 500.
+- **The rest of the skill runs unchanged on Ollama.** With Ollama 0.40 and `qwen2.5:1.5b`, the order lookup, the refund approval, the AG-UI stream and Stop went through the same endpoints as with Anthropic.
 - `_instanceof` applies to the services defined in the same file: an agent redefined in `services_dev.yaml` lost the call.
 
 ### 6. Neuron exceptions to HTTP statuses
@@ -226,21 +258,22 @@ use NeuronAI\HttpClient\Curl\CurlHttpClient;
 use NeuronAI\HttpClient\HttpClientInterface;
 use NeuronAI\HttpClient\StoppableHttpClient;
 use NeuronAI\Providers\AIProviderInterface;
-use NeuronAI\Providers\Anthropic\Anthropic;
 use NeuronAI\Tools\FrontendTool;
 use NeuronAI\Tools\ToolInterface;
 use NeuronAI\Workflow\Executor\ExecutionRequest;
 use NeuronAI\Workflow\Persistence\PersistenceInterface;
 use NeuronAI\Workflow\WorkflowStatus;
+use Psr\Container\ContainerInterface;
 use Psr\Log\LoggerInterface;
 use Symfony\Component\DependencyInjection\Attribute\Autowire;
+use Symfony\Component\DependencyInjection\Attribute\AutowireLocator;
 use Symfony\Component\DependencyInjection\Attribute\AutowireServiceClosure;
 
 class SupportAgent extends Agent
 {
     public function __construct(
-        #[Autowire(env: 'ANTHROPIC_API_KEY')] protected string $anthropicKey,
-        #[Autowire(env: 'ANTHROPIC_MODEL')] protected string $anthropicModel,
+        #[AutowireLocator('neuron.provider', indexAttribute: 'key')] protected ContainerInterface $providers,
+        #[Autowire(env: 'NEURON_PROVIDER')] protected string $providerName,
         #[AutowireServiceClosure(MessageStoreInterface::class)] protected Closure $conversations,
         #[AutowireServiceClosure(PersistenceInterface::class)] protected Closure $runs,
         protected StopSignal $stopSignal,
@@ -252,14 +285,11 @@ class SupportAgent extends Agent
 
     protected function provider(): AIProviderInterface
     {
-        return new Anthropic(
-            key: $this->anthropicKey,
-            model: $this->anthropicModel,
-            httpClient: new StoppableHttpClient(
-                client: $this->transport(),
-                shouldStop: fn (): bool => $this->stopSignal->raised($this->getThreadId()),
-            ),
-        );
+        // A new provider on every get(): this copy attaches its own Stop client.
+        return $this->providers->get($this->providerName)->setHttpClient(new StoppableHttpClient(
+            client: $this->transport(),
+            shouldStop: fn (): bool => $this->stopSignal->raised($this->getThreadId()),
+        ));
     }
 
     /** The provider's HTTP client: a test subclass scripts a streamed answer here. */
@@ -328,7 +358,7 @@ class SupportAgent extends Agent
 }
 ```
 
-- **Each agent owns its provider.** The hook builds it per segment from injected env values: each agent picks its model, no provider instance is shared between agents, and the Stop predicate knows the thread. Do not register a global `AIProviderInterface`; tests use `setAiProvider()`, which wins over the hook and reaches every copy. `transport()` is the seam a real Stop test replaces (Testing).
+- **Each agent builds its own provider.** The hook takes a new one from the locator every segment, the one `NEURON_PROVIDER` names, and attaches the Stop client, which only the agent can build: it needs the thread ID. Do not register a global `AIProviderInterface`: a promoted `protected AIProviderInterface $provider` would then be autowired into the Agent's own property, and the hook with its Stop client would never run. Tests use `setAiProvider()`, which wins over the hook and reaches every copy. `transport()` is the seam a real Stop test replaces (Testing).
 - **Promoted properties must not reuse Agent property names**: a fatal error when the types differ (`$messageStore`, `$persistence`, `$channel`: `Type of …::$messageStore must be ?NeuronAI\Chat\History\MessageStoreInterface`), a silent override when they match (a promoted `$provider` bypasses the `provider()` hook, and with it the Stop client). Always call `parent::__construct()`.
 - **`recoverFailedTurn()` finishes a failed turn before the next one.** Without it, the next `chat()` or `stream()` closes a turn that failed after it stored its question (the client disconnected or the provider failed after a tool step, an approved tool threw): the history keeps the tool calls and results the turn recorded, a tool call left without a result (an approved tool threw) gets an error result saying its outcome is unknown, and the model is told its previous answer was interrupted. Every endpoint that starts a turn calls it first, on a copy with no stream adapter or channel: an adapter factory returns the same instance for every segment, and the relay reads only the first segment. The failed turn's answer lands in history before the new question; if finishing it fails again, so does the new message, until `resetConversation()` clears the thread. It finishes a turn that stored nothing too (a provider error at the first inference, a Stop before the first word): a user who sends the same question again gets it answered twice. It only sees failed runs: a request killed outright (SIGKILL, OOM, `request_terminate_timeout`) leaves its run `running`, and once its lease expires the next message supersedes it and closes the turn instead. To change what the closing says: **neuron-agent** ("Failed turns, pending approvals, and the lease").
 
@@ -746,6 +776,7 @@ protected function agent(): SupportAgent
 - **Keep evaluations out of the conversation tables.** Setters win over the hooks and stay on the copy: after runs on MySQL, `chat_messages` and `workflow_store` were empty and the container's agent still had no stores; a copy without the setters wrote its thread to `chat_messages`.
 - **Multi-turn:** `Conversation::make($this->agent())` binds its own copy with `for()`, which kept the in-memory stores (the conversation's 6 messages were in the evaluator's `InMemoryMessageStore`), but to an `eval_…` thread that names no customer: `customerId()` refused it with `LogicException: Thread 'eval_…' names no customer.` The conversation evaluator pins its tools on its copy with `->setTools([new OrderStatusTool($this->orders, self::CUSTOMER), new RefundOrderTool($this->orders, $this->logger, self::CUSTOMER)])`; a setter wins over the `tools()` hook.
 - **A database of its own.** The tools run for real: the approved refund refunded the order. Point `DATABASE_URL` at a dedicated database and rebuild it before every run, CI included: drop, create, migrate, and load the fixtures that create the customer and the orders the datasets name (the commands are in the reference).
+- **Evaluate the provider you deploy.** `bin/console` reads `.env.local`, where a laptop names Ollama: export `NEURON_PROVIDER` and the production key next to `DATABASE_URL` before `neuron:evaluate` (an exported variable wins over `.env.local`), or the scores measure the local model instead of what users get.
 - **CI.** Fail the job on the command's exit code, persist `var/evaluation/cache`, run with `--cache` and schedule a `--fresh` run. `--cache` replays `run()` until `run()`, its dataset item or a file in `cacheDependencies()` changes, and the agent's prompt and tools live outside `run()`: every evaluator that receives the agent declares `public function cacheDependencies(): array { return [SupportAgent::class, OrderStatusTool::class, RefundOrderTool::class]; }`. Without it a changed prompt still gave `Cached runs: 5 of 5` and called no model; with it every item ran again.
 - `vendor/bin/neuron evaluation --autoload-file=…` with a `$container->get()` resolver in `evaluation.php` fails: evaluators are private services (`has been removed or inlined when the container was compiled`). Use the console command.
 
@@ -760,6 +791,7 @@ Fake the provider on the shared agent before the first request, and keep one ker
 - The stores run against the test database: build it with the app's migrations in `tests/bootstrap.php` (unlink and migrate on SQLite; drop, create and migrate on MySQL, MariaDB or PostgreSQL) and empty `chat_messages`, `workflow_store` and the app's tables in `setUp()`.
 - Replace `RedisRelay` in the test container with a subclass whose `publisher()` returns a `FakeChannel` and whose `relay()` only dispatches. Call handlers directly, then `$channel->assertSuspended()` or `assertCompleted()`; the relay endpoint's tests read the queued message from `static::getContainer()->get('messenger.transport.async')->getSent()`.
 - **Stop.** `FakeAIProvider` replaces the provider and its Stop client, so a faked turn never stops: test the flag through the endpoints (204, raised, cleared by the next turn), and a real stop with a subclass whose `transport()` streams a scripted answer.
+- **The scripted stream is Anthropic's**, so the Stop tests need the Anthropic provider: the suite reads `.env` and `.env.test`, never `.env.local`, and kept Anthropic with `NEURON_PROVIDER=ollama` in `.env.local`. Keep the local switch out of `.env`, `.env.test` and the shell that runs the tests.
 
 Read [references/testing.md](references/testing.md) for the base class (with the SSE `frames()` parser), the `when@test` transport and both bootstraps, approval tests over JSON and AG-UI, a failed turn finished before the next one, the relay endpoint and the handler tests, and a real Stop. Fakes and assertions: **neuron-test**.
 
@@ -770,6 +802,9 @@ Read [references/testing.md](references/testing.md) for the base class (with the
 - **A Mercure cookie that is never renewed**: the hub closes the connection when the token expires and refuses the browser's reconnection, so the page goes silent. Call the subscription endpoint again at half the token's lifetime.
 - **`SupportAgent::make()` or `make(workflowId: …)`**: `ArgumentCountError` or `Unknown named parameter $workflowId`, because the agent has its own constructor. Inject it from the container and bind it with `for()`.
 - **A promoted constructor property named like an Agent property**: fatal when the types differ (`$messageStore`, `$persistence`, `$channel`), a silent override when they match (a promoted `$provider` bypasses the `provider()` hook).
+- **A provider service left shared** (Symfony's default): every agent copy gets one provider, and the last copy to attach its Stop client wins: an agent whose tool ran a second agent ignored Stop. Declare provider services `shared: false`.
+- **`NEURON_PROVIDER=ollama` in `.env`** instead of `.env.local`: it is committed, so servers without the variable and the test suite run on Ollama.
+- **Ollama with its default context**: past it the oldest messages are dropped without an error, and Neuron's trimming cannot see it. Set `num_ctx` on the Ollama service. **A local model without tool support**: every turn of an agent with tools fails with "HTTP 400 … does not support tools".
 - **A PDO captured once** (a shared store, a store built in a constructor): dead after the server drops the connection. Use `shared: false` stores plus `doctrine_ping_connection`.
 - **`doctrine_transaction` on the agents' bus**: runs invisible while the handler runs, erased on rollback.
 - **`redeliver_timeout` below the longest turn** without `--keepalive`: the same turn runs twice.
