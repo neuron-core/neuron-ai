@@ -24,7 +24,6 @@
     },
     "@hono/node-server": "^2.1.5",
     "graphql-scalars": "^2.0.1",
-    "katex": "^0.18.2",
-    "zod": "^4.6.7"
+    "katex": "^0.18.2"
   }
 }
