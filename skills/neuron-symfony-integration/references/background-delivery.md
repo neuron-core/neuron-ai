@@ -466,6 +466,10 @@ IQ_STREAM_APP_SECRET=...                          # at least 32 bytes; bin/conso
 - `%env()%` reads Symfony's secrets too, which `IQClient::fromEnvironment()` would not. Without `IQ_STREAM_PUBLIC_URL`, tickets point at `IQ_STREAM_URL`.
 - The client holds the app's secret: it signs the page's ticket and a short-lived token for every request the worker opens. Neither the controller nor the handler builds a token.
 
+### Local development
+
+IQ's image is not public, so there is no IQ server to run on a laptop. Local development publishes to the managed IQ service, like production, through an IQ app of its own; the free plan is enough for one developer. The worker publishes to IQ and the page subscribes to it, so nothing has to reach the laptop. Put that app's `IQ_STREAM_URL`, `IQ_STREAM_APP_KEY` and `IQ_STREAM_APP_SECRET`, as its page in the IQ dashboard lists them, in `.env.local`, which is not committed, and no `IQ_STREAM_PUBLIC_URL`: workers and browsers reach the app at the same address. Production sets the production app's keys in its environment and secrets. Nothing else changes between the two. Do not switch to another delivery for local development: its controller, page and authorization differ from IQ's, and production would run a path nobody ran locally.
+
 ### The stream travels with the message
 
 A stream carries one segment: once a segment closes it, IQ refuses any other with `stream_closed`. So every message gets a stream of its own, a continuation included, and the run ID cannot be the stream's ID, since a continuation and a retry share it. Both messages of [background-runs.md](background-runs.md) carry the ticket's stream, as one more argument:

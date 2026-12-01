@@ -414,7 +414,7 @@ In the browser, `subscribeToMercure` from `@neuron-core/streaming` takes the `Ev
 
 ### IQStreamChannel
 
-`IQStreamChannel` publishes the segment to an IQ streaming server (the `ghcr.io/neuron-core/iq-stream` image), which relays it to browsers over plain Server-Sent Events. It publishes through the server's PHP client, which the application requires: `composer require neuron-core/iq-stream-php`. The channel holds one request open from the segment's first event to its end and writes every event into it as soon as it is produced, which is how IQ is meant to be published to.
+`IQStreamChannel` publishes the segment to an IQ streaming server, which relays it to browsers over plain Server-Sent Events. It publishes through the server's PHP client, which the application requires: `composer require neuron-core/iq-stream-php`. The channel holds one request open from the segment's first event to its end and writes every event into it as soon as it is produced, which is how IQ is meant to be published to.
 
 IQ authorizes every request with a token signed with the app's secret, and the client signs them: the application never builds a token. It takes three moves, and only a string crosses from the endpoint to the job:
 
@@ -443,6 +443,7 @@ $state = $agent->chat(new UserMessage($message), stream: true);
 
 Every frame is the same `{streamId, sequence, type, data}` envelope as Redis, Pusher and Mercure, sent without an SSE event name, so the browser's `message` listener receives them all. A terminal envelope closes the IQ stream after its own frame: a completed or interrupted segment ends it, and subscribers get `iq:end`; a failed one fails it, and they get `iq:fail` with the reason `publisher`.
 
+- **Local development publishes to IQ too.** IQ's image is not public, so there is no server to run on a laptop: local development uses the managed IQ service through an IQ app of its own, with that app's URL, key and secret in the local environment and no `IQ_STREAM_PUBLIC_URL`. Production keeps its own app's keys. The worker and the page both reach IQ from the laptop, and nothing else changes. Do not switch to another channel locally: its endpoint and page differ from IQ's.
 - **Only the stream ID goes to the job.** Never the client or the ticket: the client holds the app's secret, and a job's arguments wait in the queue as they are. The job takes the client from the container, or makes its own with `IQClient::fromEnvironment()`.
 - **One ticket per segment.** A closed stream takes no more frames: a second segment on it is refused with `stream_closed`. Every request that runs the agent makes a new ticket and answers with it, a continuation after an approval or an interruption included, and the browser subscribes to the new one. Do not use the run ID as the stream ID: a continuation and a redelivered job share it.
 - **A job that waits in a queue.** A page that subscribes first keeps the stream waiting for its worker for 30 seconds by default, after which the stream fails with `publisher_timeout`. Where the job can wait longer, reserve the stream in the endpoint, `$iq->reserve($ticket->streamId)`: it then waits for its worker for as long as the server waits for an idle stream, two minutes by default.
