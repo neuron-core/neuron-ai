@@ -183,7 +183,9 @@ class EvaluatorRunnerTest extends TestCase
     /** @return array<string, array{EvaluatorRunner}> */
     public static function failingChildHookProvider(): array
     {
-        $fail = static fn () => throw new RuntimeException('connection refused');
+        $fail = static function (): never {
+            throw new RuntimeException('connection refused');
+        };
 
         return [
             'before' => [new EvaluatorRunner(beforeChild: $fail)],
