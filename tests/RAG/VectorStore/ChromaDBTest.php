@@ -4,8 +4,11 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\RAG\VectorStore;
 
+use JsonException;
 use NeuronAI\Exceptions\HttpException;
+use NeuronAI\Exceptions\VectorStoreException;
 use NeuronAI\RAG\Document;
+use NeuronAI\RAG\Schema\DocumentSchemaException;
 use NeuronAI\RAG\VectorStore\ChromaVectorStore;
 use NeuronAI\RAG\VectorStore\Filter\Filter;
 use NeuronAI\RAG\VectorStore\Filter\FilterGroup;
@@ -39,7 +42,9 @@ class ChromaDBTest extends TestCase
     }
 
     /**
+     * @throws DocumentSchemaException
      * @throws HttpException
+     * @throws VectorStoreException
      */
     public function test_add_document_and_search(): void
     {
@@ -57,7 +62,10 @@ class ChromaDBTest extends TestCase
     }
 
     /**
+     * @throws DocumentSchemaException
      * @throws HttpException
+     * @throws JsonException
+     * @throws VectorStoreException
      */
     public function test_add_multiple_document_and_search(): void
     {
@@ -78,7 +86,9 @@ class ChromaDBTest extends TestCase
     }
 
     /**
+     * @throws DocumentSchemaException
      * @throws HttpException
+     * @throws VectorStoreException
      */
     public function test_scores_are_cosine_similarities(): void
     {
@@ -106,6 +116,9 @@ class ChromaDBTest extends TestCase
 
     /**
      * @throws HttpException
+     * @throws JsonException
+     * @throws VectorStoreException
+     * @throws DocumentSchemaException
      */
     public function test_delete_by_type(): void
     {
