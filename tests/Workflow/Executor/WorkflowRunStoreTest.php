@@ -4,10 +4,12 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\Workflow\Executor;
 
+use Amp\Future;
 use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Tests\Workflow\Persistence\Stub\CountingPersistence;
 use NeuronAI\Tests\Workflow\Persistence\Stub\RecordingPersistence;
+use NeuronAI\Tests\Workflow\Persistence\Stub\SuspendingPersistence;
 use NeuronAI\Workflow\Events\StartEvent;
 use NeuronAI\Workflow\Executor\Ignition;
 use NeuronAI\Workflow\Executor\StepResult;
@@ -19,8 +21,12 @@ use NeuronAI\Workflow\WorkflowState;
 use NeuronAI\Workflow\WorkflowStatus;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+use Revolt\EventLoop\Suspension;
 use RuntimeException;
 
+use function Amp\async;
+use function Amp\delay;
 use function time;
 
 class WorkflowRunStoreTest extends TestCase
@@ -205,6 +211,89 @@ class WorkflowRunStoreTest extends TestCase
         $this->expectExceptionMessage('Stale execution attempt 1');
 
         $memoizer->memo('provider', fn (): string => 'result');
+    }
+
+    public function test_concurrent_fibers_sharing_a_store_commit_one_after_another(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1', leaseTimeout: 300);
+        $store->initialize(
+            new WorkflowControl('run-1', WorkflowStatus::Running, leaseExpiresAt: 1000),
+            new Ignition('run-1', new StartEvent()),
+        );
+
+        // Each Fiber derives its control from the current one and suspends
+        // inside the backend's write.
+        $commit = fn (int $lease): Future => async(fn () => $store->exclusively(
+            fn () => $store->commitStep(new StepResult("step-{$lease}"), $store->control()->heartbeat($lease)),
+        ));
+        Future\await([$commit(2000), $commit(3000)]);
+
+        $reloaded = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1', leaseTimeout: 300);
+        $this->assertSame(3000, $reloaded->loadControl()?->leaseExpiresAt);
+        $this->assertNotNull($reloaded->loadStep('step-2000'));
+        $this->assertNotNull($reloaded->loadStep('step-3000'));
+    }
+
+    public function test_a_failing_operation_releases_the_store_to_a_waiting_fiber(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1');
+        $store->initialize(
+            new WorkflowControl('run-1', WorkflowStatus::Running),
+            new Ignition('run-1', new StartEvent()),
+        );
+
+        $failing = async(fn (): mixed => $store->exclusively(function () use ($store): never {
+            $store->commitStep(new StepResult('step-1'));
+            throw new RuntimeException('Failed after the commit.');
+        }));
+        $waiting = async(fn () => $store->exclusively(fn () => $store->commitStep(new StepResult('step-2'))));
+
+        $waiting->await();
+        $this->assertNotNull($store->loadStep('step-2'));
+        $this->expectExceptionMessage('Failed after the commit.');
+        $failing->await();
+    }
+
+    public function test_a_cancelled_waiter_hands_the_store_to_the_next_one(): void
+    {
+        $store = new WorkflowRunStore(new InMemoryPersistence(), new PhpSerializer(), 'workflow-1');
+        $entered = [];
+
+        /** @var Suspension<null>|null $holding */
+        $holding = null;
+        $holder = async(function () use ($store, &$holding): void {
+            $store->exclusively(function () use (&$holding): void {
+                $holding = EventLoop::getSuspension();
+                $holding->suspend();
+            });
+        });
+
+        // A Fiber has one suspension, so this is the one the waiter queues.
+        /** @var Suspension<null>|null $waiting */
+        $waiting = null;
+        $cancelled = async(function () use ($store, &$waiting, &$entered): void {
+            $waiting = EventLoop::getSuspension();
+            $store->exclusively(function () use (&$entered): void {
+                $entered[] = 'cancelled';
+            });
+        });
+        $next = async(function () use ($store, &$entered): void {
+            $store->exclusively(function () use (&$entered): void {
+                $entered[] = 'next';
+            });
+        });
+
+        delay(0);
+        $waiting->throw(new RuntimeException('Cancelled while waiting.'));
+        $holding->resume();
+
+        $holder->await();
+        $next->await();
+        $this->assertSame(['next'], $entered);
+        $this->expectExceptionMessage('Cancelled while waiting.');
+        $cancelled->await();
     }
 
     public function test_existing_memoizer_uses_the_stores_latest_control_snapshot(): void

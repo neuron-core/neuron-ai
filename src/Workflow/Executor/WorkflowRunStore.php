@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace NeuronAI\Workflow\Executor;
 
 use Closure;
+use Fiber;
 use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Exceptions\WorkflowRefusedException;
@@ -12,9 +13,14 @@ use NeuronAI\Workflow\Persistence\PersistenceInterface;
 use NeuronAI\Workflow\Persistence\Serializer;
 use NeuronAI\Workflow\RefusalReason;
 use NeuronAI\Workflow\WorkflowState;
+use Revolt\EventLoop;
+use Revolt\EventLoop\Suspension;
 use Throwable;
 
 use function array_key_exists;
+use function array_search;
+use function array_shift;
+use function array_splice;
 use function time;
 
 /**
@@ -58,6 +64,18 @@ final class WorkflowRunStore
      * it did not write, so unknown keys are absent without a backend read.
      */
     protected bool $freshRun = false;
+
+    /**
+     * Holder of the store's write lock: concurrent branches share the store,
+     * and a write that suspends inside the backend must not see the control
+     * it derives from or the snapshot it expects change underneath it.
+     */
+    protected ?Fiber $holder = null;
+
+    protected int $holds = 0;
+
+    /** @var list<Suspension<null>> */
+    protected array $waiting = [];
 
     public function __construct(
         protected PersistenceInterface $persistence,
@@ -138,6 +156,40 @@ final class WorkflowRunStore
         return $this->control instanceof WorkflowControl;
     }
 
+    /**
+     * Runs the operation as the store's only writer. Read control, derive
+     * the next one and commit it inside one call, so a concurrent branch
+     * cannot commit in between. Reentrant for the holding Fiber.
+     *
+     * Contention needs concurrent Fibers, so only then does a waiter suspend
+     * on the Revolt event loop the Fibers run on.
+     *
+     * @template T
+     * @param Closure(): T $operation
+     * @return T
+     * @internal
+     */
+    public function exclusively(Closure $operation): mixed
+    {
+        $fiber = Fiber::getCurrent();
+        if ($this->holds === 0 || $this->holder !== $fiber) {
+            while ($this->holds > 0) {
+                $this->awaitRelease();
+            }
+            $this->holder = $fiber;
+        }
+
+        $this->holds++;
+        try {
+            return $operation();
+        } finally {
+            if (--$this->holds === 0) {
+                $this->holder = null;
+                $this->wakeNextWaiter();
+            }
+        }
+    }
+
     public function replaceControl(WorkflowControl $control): void
     {
         $this->commit([], $control);
@@ -174,19 +226,21 @@ final class WorkflowRunStore
      */
     public function deleteIfOwned(): bool
     {
-        $deleted = $this->persistence->deleteIfUnchanged(
-            $this->workflowId,
-            self::CONTROL_KEY,
-            $this->expectedControlValue(),
-        );
+        return $this->exclusively(function (): bool {
+            $deleted = $this->persistence->deleteIfUnchanged(
+                $this->workflowId,
+                self::CONTROL_KEY,
+                $this->expectedControlValue(),
+            );
 
-        if ($deleted) {
-            $this->control = null;
-            $this->controlSnapshot = null;
-            $this->resetRecords();
-        }
+            if ($deleted) {
+                $this->control = null;
+                $this->controlSnapshot = null;
+                $this->resetRecords();
+            }
 
-        return $deleted;
+            return $deleted;
+        });
     }
 
     /**
@@ -243,7 +297,7 @@ final class WorkflowRunStore
         }
 
         $value = $operation();
-        $this->commit([$key => $value], $this->renewedLease());
+        $this->exclusively(fn () => $this->commit([$key => $value], $this->renewedLease()));
 
         return $value;
     }
@@ -254,10 +308,12 @@ final class WorkflowRunStore
      */
     public function heartbeat(): void
     {
-        $control = $this->renewedLease();
-        if ($control !== $this->control) {
-            $this->replaceControl($control);
-        }
+        $this->exclusively(function (): void {
+            $control = $this->renewedLease();
+            if ($control !== $this->control) {
+                $this->replaceControl($control);
+            }
+        });
     }
 
     public function recallMemo(string $stepId, string $name): mixed
@@ -323,32 +379,59 @@ final class WorkflowRunStore
      */
     protected function commit(array $records, ?WorkflowControl $control = null): void
     {
-        $committed = $this->serializeRecords($records);
-        $writes = $committed;
-        $controlSnapshot = $this->expectedControlValue();
-        if ($control instanceof \NeuronAI\Workflow\Executor\WorkflowControl && $control !== $this->control) {
-            $controlSnapshot = $this->serializer->serialize($control);
-            $writes[self::CONTROL_KEY] = $controlSnapshot;
-        }
+        $this->exclusively(function () use ($records, $control): void {
+            $committed = $this->serializeRecords($records);
+            $writes = $committed;
+            $controlSnapshot = $this->expectedControlValue();
+            if ($control instanceof WorkflowControl && $control !== $this->control) {
+                $controlSnapshot = $this->serializer->serialize($control);
+                $writes[self::CONTROL_KEY] = $controlSnapshot;
+            }
 
-        if (!$this->persistence->writeIfUnchanged(
-            $this->workflowId,
-            self::CONTROL_KEY,
-            $this->expectedControlValue(),
-            $writes,
-        )) {
-            $current = $this->control();
-            throw new WorkflowRefusedException(
-                "Stale execution attempt {$current->executionAttempt} cannot write workflow ID '{$this->workflowId}'.",
-                RefusalReason::StaleAttempt,
-            );
-        }
+            if (!$this->persistence->writeIfUnchanged(
+                $this->workflowId,
+                self::CONTROL_KEY,
+                $this->expectedControlValue(),
+                $writes,
+            )) {
+                $current = $this->control();
+                throw new WorkflowRefusedException(
+                    "Stale execution attempt {$current->executionAttempt} cannot write workflow ID '{$this->workflowId}'.",
+                    RefusalReason::StaleAttempt,
+                );
+            }
 
-        $this->control = $control ?? $this->control;
-        $this->controlSnapshot = $controlSnapshot;
-        foreach ($committed as $key => $value) {
-            $this->records[$key] = $value;
+            $this->control = $control ?? $this->control;
+            $this->controlSnapshot = $controlSnapshot;
+            foreach ($committed as $key => $value) {
+                $this->records[$key] = $value;
+            }
+        });
+    }
+
+    /**
+     * Suspends until a release wakes this Fiber. A waiter that unwinds
+     * instead, because its Fiber is destroyed, leaves the queue, so no later
+     * release resumes a Fiber that no longer waits for the lock.
+     */
+    protected function awaitRelease(): void
+    {
+        /** @var Suspension<null> $suspension */
+        $suspension = EventLoop::getSuspension();
+        $this->waiting[] = $suspension;
+        try {
+            $suspension->suspend();
+        } finally {
+            $position = array_search($suspension, $this->waiting, true);
+            if ($position !== false) {
+                array_splice($this->waiting, $position, 1);
+            }
         }
+    }
+
+    protected function wakeNextWaiter(): void
+    {
+        array_shift($this->waiting)?->resume();
     }
 
     /**
