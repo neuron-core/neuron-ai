@@ -291,7 +291,8 @@ final class Segment
         }
 
         try {
-            $this->store->replaceControl($this->store->control()->failed());
+            // Branch fibers a discarded consumer left running may still commit.
+            $this->store->exclusively(fn () => $this->store->replaceControl($this->store->control()->failed()));
         } catch (Throwable) {
             // A newer owner won the control record. Preserve the original failure.
         }
@@ -416,38 +417,42 @@ final class Segment
             throw $error;
         }
 
-        $control = $this->store->control();
-        if ($resuming) {
-            $control = $this->settleInterrupt($control);
-        }
-        if ($terminal instanceof InterruptEvent) {
-            $request = $terminal->request->withId($control->nextInterruptId);
-            $terminal = InterruptEvent::fromRequest($request, $terminal->wait);
-            $control = $control->addInterrupt(new ActiveInterrupt($request, stepId: $stepId));
-            $this->pauseRequested = true;
-            $marker = new StepResult(stepId: $stepId, event: $terminal, state: $state);
-            $this->store->commitStep($marker, $control);
-            return $marker;
-        }
+        // Concurrent branches share the store: the control this step derives
+        // must still be current when its commit lands.
+        return $this->store->exclusively(function () use ($resuming, $terminal, $state, $branchId, $stepId): StepResult {
+            $control = $this->store->control();
+            if ($resuming) {
+                $control = $this->settleInterrupt($control);
+            }
+            if ($terminal instanceof InterruptEvent) {
+                $request = $terminal->request->withId($control->nextInterruptId);
+                $terminal = InterruptEvent::fromRequest($request, $terminal->wait);
+                $control = $control->addInterrupt(new ActiveInterrupt($request, stepId: $stepId));
+                $this->pauseRequested = true;
+                $marker = new StepResult(stepId: $stepId, event: $terminal, state: $state);
+                $this->store->commitStep($marker, $control);
+                return $marker;
+            }
 
-        $result = new StepResult(stepId: $stepId, event: $terminal, state: $state);
+            $result = new StepResult(stepId: $stepId, event: $terminal, state: $state);
 
-        // The step that ends the run is settled at once, and settling is the
-        // durable write that follows it: a record of its own would be written
-        // only to be deleted or superseded by the outcome.
-        if ($terminal instanceof StopEvent && $branchId === null) {
+            // The step that ends the run is settled at once, and settling is the
+            // durable write that follows it: a record of its own would be written
+            // only to be deleted or superseded by the outcome.
+            if ($terminal instanceof StopEvent && $branchId === null) {
+                return $result;
+            }
+
+            if ($this->store->leaseTimeout !== null) {
+                // The commit carries the lease renewal for the node that runs
+                // next, in full and at no write of its own.
+                $control = $control->heartbeat(time() + $this->store->leaseTimeout);
+            }
+
+            $this->store->commitStep($result, $control);
+
             return $result;
-        }
-
-        if ($this->store->leaseTimeout !== null) {
-            // The commit carries the lease renewal for the node that runs
-            // next, in full and at no write of its own.
-            $control = $control->heartbeat(time() + $this->store->leaseTimeout);
-        }
-
-        $this->store->commitStep($result, $control);
-
-        return $result;
+        });
     }
 
     /**
