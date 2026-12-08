@@ -14,9 +14,12 @@ use NeuronAI\Tools\ToolOutput;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
+use function escapeshellarg;
+use function exec;
 use function file_get_contents;
 use function file_put_contents;
 use function mkdir;
+use function sprintf;
 use function str_repeat;
 use function uniqid;
 
@@ -156,6 +159,16 @@ class FileSystemToolTest extends TestCase
 
         $this->assertAccessDenied((WriteFileTool::make($this->scope))('linked/planted/file.txt', 'x'));
         $this->assertDirectoryDoesNotExist($this->base . '/scope-sibling/planted');
+    }
+
+    public function test_directory_replaced_by_an_outside_symlink_after_a_read_is_refused(): void
+    {
+        $tool = ReadFileTool::make($this->scope);
+        $this->assertStringStartsWith('nested', $tool('sub/inner.txt'));
+
+        $this->replaceWithSymlinkFromAnotherProcess($this->scope . '/sub', $this->base . '/scope-sibling');
+
+        $this->assertAccessDenied($tool('sub/leak.txt'));
     }
 
     public function test_dangling_symlink_is_refused(): void
@@ -298,5 +311,21 @@ class FileSystemToolTest extends TestCase
         $this->assertTrue($result->isError());
         $this->assertStringStartsWith('Access denied:', $result->getText());
         $this->assertStringEndsWith("is outside the working scope '{$this->scope}'.", $result->getText());
+    }
+
+    /**
+     * Deleting the directory from PHP would empty its realpath cache and hide
+     * the stale resolution the swap must leave behind, so a shell does it.
+     */
+    protected function replaceWithSymlinkFromAnotherProcess(string $directory, string $target): void
+    {
+        exec(
+            sprintf('rm -r %1$s && ln -s %2$s %1$s', escapeshellarg($directory), escapeshellarg($target)),
+            result_code: $exitCode
+        );
+
+        if ($exitCode !== 0) {
+            $this->markTestSkipped('A shell cannot replace the directory with a symlink on this platform.');
+        }
     }
 }

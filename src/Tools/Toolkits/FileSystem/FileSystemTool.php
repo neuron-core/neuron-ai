@@ -10,6 +10,7 @@ use NeuronAI\Tools\ToolOutput;
 
 use function array_pop;
 use function basename;
+use function clearstatcache;
 use function dirname;
 use function file_exists;
 use function implode;
@@ -84,9 +85,17 @@ abstract class FileSystemTool extends Tool
      * through realpath() so symlinks are followed; the trailing segments that
      * do not exist yet are appended literally. Null when the existing part
      * cannot be resolved, as for a dangling symlink.
+     *
+     * PHP's realpath cache is emptied first: it keeps each resolution for
+     * realpath_cache_ttl seconds, so a directory that another process has
+     * since replaced with a symlink pointing outside would still resolve
+     * inside the scope. All of it, since the stale entry can belong to any
+     * parent directory.
      */
     protected function canonicalize(string $path): ?string
     {
+        clearstatcache(true);
+
         [$drive, $rest] = $this->splitDrive($path);
         $segments = [];
 
