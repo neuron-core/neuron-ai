@@ -286,6 +286,38 @@ class DataAnalystAgent extends Agent
 }
 ```
 
+Remote MCP servers work the same way: pass a `url` instead of a `command`, and a `token` to send as a
+Bearer authorization header. For example, [Floo](https://getfloo.com/docs/guides/mcp) is a remote MCP server
+that builds and runs production web apps with your agent: hosting, Postgres, auth, scheduled jobs and
+storage, managed through MCP.
+
+```php
+<?php
+
+namespace App\Neuron;
+
+use NeuronAI\Agent\Agent;
+use NeuronAI\MCP\McpConnector;
+
+class FlooAgent extends Agent
+{
+    ...
+
+    protected function tools(): array
+    {
+        return [
+            // Connect to the remote Floo MCP server
+            ...McpConnector::make([
+                'url' => 'https://api.getfloo.com/mcp',
+                'token' => env('FLOO_KEY'),
+            ])->tools(),
+        ];
+    }
+}
+```
+
+A runnable version is in [`examples/agent/floo-mcp.php`](examples/agent/floo-mcp.php).
+
 Learn more about MCP connector in the [documentation](https://docs.neuron-ai.dev/agent/mcp-connector).
 
 <a name="structured">
