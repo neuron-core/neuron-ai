@@ -127,5 +127,18 @@ Relies on clean design, descriptive naming conventions, and logical structure.
 - Small functions: Break large, complex blocks of code into small, single-purpose functions that read like a story.
 - Meaningful errors: Replace generic error codes with expressive, descriptive exceptions or named constants
 
-Add comments only if you need to explain critical why (the business logic or design constraint) rather than the what or how,
-which should already be obvious from reading the code itself.
+Add comments only if you need to explain critical why (the business logic or design constraint) rather than the what or how, which should already be obvious from reading the code itself.
+
+When you need to add a comment, ALWAYS use the followig format:
+
+```php
+class Example
+{
+	/**
+	 * Doc block of methods, properties, and classes here...
+	 */
+	protected function methods()
+	{
+	}
+}
+```
