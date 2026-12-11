@@ -414,7 +414,7 @@ In the browser, `subscribeToMercure` from `@neuron-core/streaming` takes the `Ev
 
 ### IQStreamChannel
 
-`IQStreamChannel` publishes the segment to an IQ streaming server, which relays it to browsers over plain Server-Sent Events. It publishes through the server's PHP client, which the application requires: `composer require neuron-core/iq-stream-php`. The channel holds one request open from the segment's first event to its end and writes every event into it as soon as it is produced, which is how IQ is meant to be published to.
+`IQStreamChannel` publishes the segment to an IQ streaming server, which relays it to browsers over plain Server-Sent Events. It publishes through the server's PHP client, which the application requires: `composer require iq-stream/iq-stream-php`. The channel holds one request open from the segment's first event to its end and writes every event into it as soon as it is produced, which is how IQ is meant to be published to.
 
 IQ authorizes every request with a token signed with the app's secret, and the client signs them: the application never builds a token. It takes three moves, and only a string crosses from the endpoint to the job:
 
