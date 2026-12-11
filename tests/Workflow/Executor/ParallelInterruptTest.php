@@ -4,8 +4,10 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\Workflow\Executor;
 
+use Generator;
 use NeuronAI\Agent\Interrupt\ApprovalRequest;
 use NeuronAI\Tests\Support\ExecutorTestHelpers;
+use NeuronAI\Tests\Workflow\Persistence\Stub\SuspendingPersistence;
 use NeuronAI\Tests\Workflow\Executor\Stub\ContinuationNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\ImageFirstForkNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\ImageProcessNode;
@@ -26,9 +28,13 @@ use NeuronAI\Workflow\Node;
 use NeuronAI\Workflow\Persistence\InMemoryPersistence;
 use NeuronAI\Workflow\Workflow;
 use NeuronAI\Workflow\WorkflowState;
+use NeuronAI\Workflow\WorkflowStatus;
 use PHPUnit\Framework\Attributes\DataProvider;
+use PHPUnit\Framework\Attributes\RequiresPhp;
 use PHPUnit\Framework\TestCase;
 use stdClass;
+
+use function Amp\delay;
 
 class ParallelInterruptTest extends TestCase
 {
@@ -129,6 +135,133 @@ class ParallelInterruptTest extends TestCase
         // Only the answered branch re-enters its node; the other asks once.
         $this->assertSame(3, $counter->runs);
         $this->assertSame(2, $state->getInterruptRequest()->getId());
+    }
+
+    /**
+     * Both branches change control in the same moment, and each commit
+     * suspends inside the backend: the second commit must start from the
+     * control the first one wrote, not from the one both branches read.
+     */
+    public function test_concurrent_branch_interrupts_commit_through_a_suspending_backend(): void
+    {
+        $counter = new stdClass();
+        $counter->runs = 0;
+
+        $fork = new class () extends Node {
+            public function __invoke(StartEvent $event, WorkflowState $state): Stub\DocumentParallelEvent
+            {
+                return new Stub\DocumentParallelEvent([
+                    'text' => new Stub\TextProcessEvent(),
+                    'image' => new Stub\ImageProcessEvent(),
+                ]);
+            }
+        };
+
+        // Both branches are inside their node before either commits.
+        $text = new class ($counter) extends Node {
+            public function __construct(protected stdClass $counter)
+            {
+            }
+
+            public function __invoke(Stub\TextProcessEvent $event, WorkflowState $state): StopEvent
+            {
+                $this->counter->runs++;
+                delay(0.01);
+                $this->interrupt(new ApprovalRequest('approve text'));
+
+                return new StopEvent('text');
+            }
+        };
+        $image = new class ($counter) extends Node {
+            public function __construct(protected stdClass $counter)
+            {
+            }
+
+            public function __invoke(Stub\ImageProcessEvent $event, WorkflowState $state): StopEvent
+            {
+                $this->counter->runs++;
+                delay(0.01);
+                $this->interrupt(new ApprovalRequest('approve image'));
+
+                return new StopEvent('image');
+            }
+        };
+
+        $workflow = Workflow::make(workflowId: 'concurrent-interrupts')
+            ->setPersistence(new SuspendingPersistence())
+            ->setBranchRunner(new AsyncBranchRunner())
+            ->addNodes([$fork, $text, $image, new MergeNode()]);
+
+        $first = $workflow->run();
+        $this->assertSame(2, $counter->runs);
+        $this->assertSame(1, $first->getInterruptRequest()->getId());
+
+        $second = $workflow->run(\NeuronAI\Workflow\Executor\ExecutionRequest::resume([]));
+        $this->assertSame(3, $counter->runs);
+        $this->assertSame(2, $second->getInterruptRequest()->getId());
+        $this->assertNotSame($first->getInterruptRequest()->getMessage(), $second->getInterruptRequest()->getMessage());
+
+        $completed = $workflow->run(\NeuronAI\Workflow\Executor\ExecutionRequest::resume([]));
+        $this->assertFalse($completed->isInterrupted());
+        $this->assertSame(4, $counter->runs);
+        $this->assertTrue($completed->get('merge_node_executed'));
+    }
+
+    /**
+     * The consumer leaves while a branch commits its interruption through a
+     * suspending backend: the failure the discarded segment commits must
+     * start from the control that commit wrote.
+     *
+     * Waiting for that commit switches Fibers while the discarded generator
+     * is destroyed, which PHP allows only from 8.4.
+     */
+    #[RequiresPhp('>= 8.4')]
+    public function test_a_discarded_segment_keeps_an_interruption_a_branch_commits_meanwhile(): void
+    {
+        $fork = new class () extends Node {
+            public function __invoke(StartEvent $event, WorkflowState $state): Stub\DocumentParallelEvent
+            {
+                return new Stub\DocumentParallelEvent([
+                    'text' => new Stub\TextProcessEvent(),
+                    'image' => new Stub\ImageProcessEvent(),
+                ]);
+            }
+        };
+        $text = new class () extends Node {
+            public function __invoke(Stub\TextProcessEvent $event, WorkflowState $state): Generator
+            {
+                yield new Stub\ChunkEvent('text');
+
+                return new StopEvent('text');
+            }
+        };
+        $image = new class () extends Node {
+            public function __invoke(Stub\ImageProcessEvent $event, WorkflowState $state): StopEvent
+            {
+                $this->interrupt(new ApprovalRequest('approve image'));
+
+                return new StopEvent('image');
+            }
+        };
+
+        $workflow = Workflow::make(workflowId: 'discarded-during-commit')
+            ->setPersistence(new SuspendingPersistence())
+            ->setBranchRunner(new AsyncBranchRunner())
+            ->addNodes([$fork, $text, $image, new MergeNode()]);
+
+        // The text branch streams while the image branch's commit is suspended.
+        $discarded = $workflow->events();
+        while (!$discarded->current() instanceof Stub\ChunkEvent) {
+            $discarded->next();
+        }
+        unset($discarded);
+
+        $snapshot = $workflow->inspect();
+        $this->assertSame(WorkflowStatus::Failed, $snapshot?->status);
+        $this->assertSame('approve image', $snapshot->interrupt?->getMessage());
+
+        $recovered = $workflow->run();
+        $this->assertSame('approve image', $recovered->getInterruptRequest()?->getMessage());
     }
 
     /** @return array<string, array{bool}> */
