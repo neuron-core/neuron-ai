@@ -38,19 +38,57 @@ class DashScopeOpenAI extends OpenAI
         return $message;
     }
 
-    protected function processContentDelta(array $choice): Generator
+    /**
+     * Process DashScope-specific delta content for tool calls (reasoning_content).
+     * Accumulates metadata and yields ReasoningChunk for real-time streaming.
+     *
+     * @return Generator
+     */
+    protected function processToolCallDelta(array $choice): Generator
     {
-        $reasoningContent = $choice['delta']['reasoning_content'] ?? null;
-        if ($reasoningContent !== null) {
+        yield from parent::processToolCallDelta($choice);
+
+        if (isset($choice['delta']['reasoning_content'])) {
+            $reasoningContent = $choice['delta']['reasoning_content'];
+
+            $this->streamState->accumulateMetadata('reasoning_content', $reasoningContent);
             $this->streamState->updateContentBlock(
                 -1,
                 new ReasoningContent($reasoningContent)
             );
+
             if ($reasoningContent !== '') {
                 yield new ReasoningChunk($this->streamState->messageId(), $reasoningContent);
             }
-        } else {
-            yield from parent::processContentDelta($choice);
+        }
+    }
+
+    /**
+     * Process DashScope-specific delta content for assistant messages (reasoning_content).
+     * Accumulates metadata and yields ReasoningChunk for real-time streaming.
+     *
+     * @return Generator
+     */
+    protected function processContentDelta(array $choice): Generator
+    {
+        // Process the formal answer (content) first — this is the parent behaviour.
+        // DashScope always sends both content and reasoning_content in every delta,
+        // with one of them being an empty string. We must let the parent run
+        // regardless of reasoning_content presence so that TextChunk is yielded.
+        yield from parent::processContentDelta($choice);
+
+        if (isset($choice['delta']['reasoning_content'])) {
+            $reasoningContent = $choice['delta']['reasoning_content'];
+
+            $this->streamState->accumulateMetadata('reasoning_content', $reasoningContent);
+            $this->streamState->updateContentBlock(
+                -1,
+                new ReasoningContent($reasoningContent)
+            );
+
+            if ($reasoningContent !== '') {
+                yield new ReasoningChunk($this->streamState->messageId(), $reasoningContent);
+            }
         }
     }
 }
