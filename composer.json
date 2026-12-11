@@ -116,6 +116,14 @@
         "allow-plugins": {
             "php-http/discovery": true
         },
-        "process-timeout": 600
+        "process-timeout": 600,
+        "policy": {
+            "advisories": {
+                "ignore-id": {
+                    "GHSA-2v85-79j8-g549": "No Carbon 2 release fixes it, and PHP 8.1 tests get Carbon 2 through illuminate/database 10",
+                    "GHSA-5m4p-gmwq-gpww": "No Carbon 2 release fixes it, and PHP 8.1 tests get Carbon 2 through illuminate/database 10"
+                }
+            }
+        }
     }
 }
