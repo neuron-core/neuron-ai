@@ -697,7 +697,7 @@ class ConversationTest extends TestCase
             $this->fail('An invalid decision must not resume the agent');
         } catch (EvaluationException $exception) {
             $this->assertSame(
-                "The approval policy returned an invalid resume payload: A decision must be 'approve', 'reject', or ['reject', reason].",
+                "The approval policy returned an invalid resume payload: A decision must be 'approve', 'reject', ['reject', reason] or 'cancel'.",
                 $exception->getMessage()
             );
         }
