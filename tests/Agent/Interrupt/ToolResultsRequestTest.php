@@ -33,6 +33,7 @@ class ToolResultsRequestTest extends TestCase
         yield 'false result' => [['pending' => ['result' => false]]];
         yield 'structured result' => [['pending' => ['result' => ['a' => [1, 2]]]]];
         yield 'error outcome' => [['pending' => ['error' => 'User cancelled']]];
+        yield 'cancel' => [['pending' => 'cancel']];
         yield 'identical restatement of an accepted result' => [['accepted' => ['result' => ['title' => 'Home']]]];
         yield 'nothing' => [[]];
     }
@@ -63,6 +64,7 @@ class ToolResultsRequestTest extends TestCase
         yield 'unknown key' => [['pending' => ['output' => 'x']], "Tool result 'pending' must contain either 'result' or a string 'error'."];
         yield 'conflicting restatement' => [['accepted' => ['result' => ['title' => 'Changed']]], "Tool result 'accepted' has already been settled with a different outcome."];
         yield 'restated as an error' => [['accepted' => ['error' => 'Failed']], "Tool result 'accepted' has already been settled with a different outcome."];
+        yield 'canceled once settled' => [['accepted' => 'cancel'], "Tool result 'accepted' has already been settled with a different outcome."];
     }
 
     /**

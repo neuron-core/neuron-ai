@@ -61,6 +61,9 @@ class ToolResultsRequest extends WaitForEventRequest
     }
 
     /**
+     * Each entry is ['result' => mixed], ['error' => string] or 'cancel', which
+     * ends the turn: the model is not called again.
+     *
      * @param array<array-key, mixed> $results
      * @throws WorkflowException
      */
@@ -75,9 +78,9 @@ class ToolResultsRequest extends WaitForEventRequest
             if (!isset($ids[$id]) && !isset($this->results[$id])) {
                 throw new WorkflowException("Tool result '{$id}' does not belong to this deferred batch.");
             }
-            if (!is_array($result) || count($result) !== 1 || (
+            if ($result !== 'cancel' && (!is_array($result) || count($result) !== 1 || (
                 !array_key_exists('result', $result) && !is_string($result['error'] ?? null)
-            )) {
+            ))) {
                 throw new WorkflowException("Tool result '{$id}' must contain either 'result' or a string 'error'.");
             }
             if (isset($this->results[$id]) && json_encode($this->results[$id]) !== json_encode($result)) {

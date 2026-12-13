@@ -668,13 +668,14 @@ expired, which a plain `run()` would supersede instead.
 A **pending approval** does lock the thread: a `chat()` while the run is
 suspended throws `RunInFlightException`, whose `interrupt` property carries the
 pending `ApprovalRequest`. Catch it
-to re-render the pending decision, and settle it with `submitApprovalDecisions($decisions)`
-(decline decisions are the cancel path).
+to re-render the pending decision, and settle it with `submitApprovalDecisions($decisions)`,
+or end the turn without another model call with `cancelToolCalls()->run()`, for a
+Cancel button or a client that drops the task (see **neuron-tool-approval**).
 
 `abandon()` discards an eligible paused, failed, or dead run without starting
 another and returns `false` when none exists. Agent refuses abandonment while
 the run waits for a tool call's approval or deferred result. Settle that call
-first, or use `resetConversation()` to abandon the run and clear chat history.
+first, end the turn with `cancelToolCalls()`, or use `resetConversation()` to abandon the run and clear chat history.
 Reset bypasses that check,
 but still respects live execution leases and retained-completion guards.
 

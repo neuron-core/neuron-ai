@@ -1,13 +1,13 @@
 ---
 name: neuron-tool-approval
-description: Implement human-in-the-loop tool approval flows with Neuron AI agents — gating risky tools behind approve/deny decisions, rendering approval UIs from chat history, submitting decisions, and building a single endpoint that handles both conversation turns and approval continuations. Use this skill whenever the user mentions tool approval, human in the loop (HITL), approve/deny actions, pending approvals, confirming dangerous tool calls, resuming a suspended agent, or building the UI side of an approval workflow.
+description: Implement human-in-the-loop tool approval flows with Neuron AI agents — gating risky tools behind approve/deny decisions, rendering approval UIs from chat history, submitting decisions, canceling a turn that waits for them, and building a single endpoint that handles both conversation turns and approval continuations. Use this skill whenever the user mentions tool approval, human in the loop (HITL), approve/deny actions, pending approvals, confirming dangerous tool calls, resuming a suspended agent, a Cancel button on a pending approval, canceling a task that waits for input (A2A CancelTask), cancelToolCalls(), or building the UI side of an approval workflow.
 ---
 
 # Neuron AI Tool Approval
 
 This skill helps you gate agent tool execution behind human approval and build the application around it: the server endpoint, the UI, and the decision round trip.
 
-Use `Agent::submitApprovalDecisions($decisions)` for tool approval and `Agent::submitToolResults($results)` for deferred tool results. Both accept maps keyed by tool call ID and stage a continuation; finish with `run()` for an `AgentState` or `events()` for a stream.
+Use `Agent::submitApprovalDecisions($decisions)` for tool approval and `Agent::submitToolResults($results)` for deferred tool results. Both accept maps keyed by tool call ID and stage a continuation; finish with `run()` for an `AgentState` or `events()` for a stream. `Agent::cancelToolCalls()` stages the end of a turn waiting on either, without another model call.
 
 ## The Mental Model
 
@@ -176,13 +176,14 @@ A client that renders from the message list (the JSON above, or Vercel `approval
 
 ## Submitting Decisions
 
-Decisions travel as a plain map keyed by `callId`. Three value forms are accepted; `submitApprovalDecisions()` rejects other values before execution:
+Decisions travel as a plain map keyed by `callId`. Four value forms are accepted; `submitApprovalDecisions()` rejects other values before execution:
 
 | You send | Meaning | What the model eventually sees |
 |---|---|---|
 | `"approve"` | Run the tool | The tool's real output. Approvals are bare — no comment channel. |
 | `"reject"` | Skip the tool | The rejection template with "No specific instruction provided." |
 | `["reject", "your reason"]` | Skip, with feedback | The rejection template with your reason verbatim. |
+| `"cancel"` | End the turn: no tool of the batch runs, the model is not called | On the next turn, "The call was canceled before it ran." for every call of the batch. See [Canceling a Turn](#canceling-a-turn). |
 
 The rejection template delivered as the tool result:
 
@@ -263,15 +264,49 @@ Treat `message` and `decisions` as mutually exclusive in the request body (400 i
 
 A pending decision has no clock of its own: a suspended run holds no lease, so
 the approval can arrive minutes or days later unless the request carries an
-`expiresAt`. Cancelling is a decline: deliver `reject` decisions and the model
-gets the rejection template as the tool result. `abandon()` refuses while an
-approval is pending, because the next turn would answer the pre-suspend tool call
-with an interruption error instead of the user's decision; `resetConversation()`
-wipes the history and frees the thread instead.
+`expiresAt`. To end the turn instead of deciding, see [Canceling a Turn](#canceling-a-turn).
+`abandon()` refuses while an approval is pending, because the next turn would
+answer the pre-suspend tool call with an interruption error instead of the user's
+decision; `resetConversation()` wipes the history and frees the thread instead.
 
-Approving a deferred tool authorizes its execution; it does not provide its result. When the frontend has executed the approved calls, send their outcomes with `submitToolResults(['call_123' => ['result' => $value]])->run()` (or `events()`). Each result entry contains exactly one `result` value or `error` string, and partial results are retained.
+Approving a deferred tool authorizes its execution; it does not provide its result. When the frontend has executed the approved calls, send their outcomes with `submitToolResults(['call_123' => ['result' => $value]])->run()` (or `events()`). Each result entry contains exactly one `result` value or `error` string, and partial results are retained. `cancelToolCalls()` ends that wait too.
 
 For streaming, a new message uses `stream($message)`; an approval continuation uses `submitApprovalDecisions($decisions)->events()`. Drain either generator, emit its chunks, then read the final `AgentState` from `$generator->getReturn()`. Calling `stream()` for the decisions branch would start a new run rather than continue the suspended one. With `AGUIAdapter` a suspended stream ends with `RUN_FINISHED` whose `outcome` lists one `confirmation` interrupt per approval action (its `id` is the callId); with `VercelAIAdapter` it ends with a `tool-approval-request` part per pending call. Map the client's answers to the decision map above and continue the same way.
+
+## Canceling a Turn
+
+A decline and a cancel both keep a gated tool from running; they differ in what comes next.
+
+| | `reject` | `cancelToolCalls()` |
+|---|---|---|
+| The run | Goes on: the model answers, knowing the action was refused | Ends where it is: the model is not called |
+| History | The rejection template as the tool result | "The call was canceled before it ran." for every call of the batch |
+| The thread | Free once the model has answered | Free at once |
+
+Decline for a "No" on the approval prompt. Cancel when nobody waits for an answer any more: a chat UI's Cancel or Stop button on a pending approval, a user who types a new message instead of deciding, a client agent that drops the task (A2A `CancelTask`).
+
+```php
+// POST /threads/{threadId}/cancel
+function cancelEndpoint(string $threadId): array
+{
+    makeAgentForThread($threadId)->cancelToolCalls()->run();   // events() streams the canceled results
+
+    return ['status' => 'canceled'];
+}
+```
+
+To let a new message move the conversation on instead of answering 409, cancel the pending turn first:
+
+```php
+$agent->cancelToolCalls()->run();
+$state = $agent->chat(new UserMessage($body['message']));
+```
+
+- **Any process, thread ID only** — it reads the pending request and answers every call in it with `"cancel"`. `submitApprovalDecisions()` and `submitToolResults()` accept `"cancel"` too, and one is enough to cancel the whole batch: it wins over the other decisions of its delivery, while results delivered with it are kept.
+- **Nothing runs** — a call approved in an earlier delivery of the same batch is canceled too: no tool runs before every decision is in.
+- **The next turn** starts on a consistent history: the batch is answered, and the agent puts "My previous response was interrupted before it was completed." before the new question.
+- **Races are fenced** — when decisions and a cancel arrive together, the first to run wins and the other's `run()` throws `StaleWorkflowRunException`. Once an approved tool runs, the turn no longer waits and the cancel's `run()` throws `WorkflowRefusedException`; a streamed answer stops through `StoppableHttpClient` (**neuron-agent**). With nothing waiting it throws `InputTranslationException`.
+- **External results** — canceling a deferred batch keeps the results already delivered; each call still waiting reads "The call was canceled before its result arrived: it may or may not have taken effect."
 
 ## A Complete Decision Round Trip
 

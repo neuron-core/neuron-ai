@@ -18,7 +18,9 @@ use function sprintf;
  * to render and use its ID to address a resume payload; decisions travel
  * inbound as a payload keyed by action id:
  *
- *   ['<callId>' => 'approve' | 'reject' | ['reject', $reason]]
+ *   ['<callId>' => 'approve' | 'reject' | ['reject', $reason] | 'cancel']
+ *
+ * A 'cancel' ends the turn: no call of the batch runs and the model is not called again.
  *
  * The request is persisted while active. Its actions and all custom metadata
  * must therefore remain portable values; live services and other runtime

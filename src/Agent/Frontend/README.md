@@ -118,6 +118,10 @@ requests, and takes precedence over mirrored message history. Cancellation omits
 the payload. Arbitrary wait cancellation and approval with edited arguments are
 unsupported; extend the translator to define those application-specific meanings.
 
+An AG-UI cancellation is a decline: the run goes on and the model answers. To end
+the turn without another model call, the application calls `Agent::cancelToolCalls()`
+from its own endpoint.
+
 Full histories may include earlier tool cycles; only IDs belonging to the active
 requests or their accepted results are considered. Conflicting duplicate answers
 and changed accepted results fail. Partial tool results use the existing engine

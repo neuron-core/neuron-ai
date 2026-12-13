@@ -23,12 +23,12 @@ class ApprovalTranslator extends ToolInputTranslator
     public function translate(array $payload, InterruptRequest $request): array
     {
         foreach ($payload as $decision) {
-            if ($decision === 'approve' || $decision === 'reject') {
+            if ($decision === 'approve' || $decision === 'reject' || $decision === 'cancel') {
                 continue;
             }
             if (!is_array($decision) || !array_is_list($decision) || count($decision) !== 2
                 || $decision[0] !== 'reject' || !is_string($decision[1])) {
-                throw new InputTranslationException("A decision must be 'approve', 'reject', or ['reject', reason].");
+                throw new InputTranslationException("A decision must be 'approve', 'reject', ['reject', reason] or 'cancel'.");
             }
         }
         return $this->translateCalls($payload, $request, ApprovalRequest::class);

@@ -208,6 +208,8 @@ Map the eager failures to statuses the client can act on:
 | AG-UI `resume[]` resolved with a result map, for the reloaded frontend wait | `AGUIInputTranslator` | The results of the pending calls |
 | AG-UI `resume[]` cancelled, for the reloaded frontend wait | `AGUIInputTranslator` | An error result for every pending call |
 
+An AG-UI `cancelled` resume is a decline: the run goes on and the model answers. A Cancel button that ends the turn without another model call posts to an endpoint that calls `cancelToolCalls()->run()` (see **neuron-tool-approval**).
+
 ### Reloading an AG-UI conversation
 
 A reloaded page rebuilds its client from storage. `AGUIAdapter::hydrate()` returns what the client held when the live stream ended: `messages` for `initialMessages`, `interrupts` for `pendingInterrupts`.

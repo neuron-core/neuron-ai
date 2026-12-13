@@ -37,6 +37,14 @@ class NativeInputTranslatorTest extends TestCase
         $this->assertSame(['a' => 'reject'], (new ApprovalTranslator())->translate(['a' => 'reject'], $request));
     }
 
+    public function test_cancel_is_a_native_answer_to_both_waits(): void
+    {
+        $results = (new ToolResultsRequest([new ToolCall('browser', 'a'), new ToolCall('browser', 'b')]))->withId(4);
+
+        $this->assertSame(['a' => 'cancel'], (new ApprovalTranslator())->translate(['a' => 'cancel'], $this->approvalRequest()));
+        $this->assertSame(['a' => 'cancel'], (new ToolResultsTranslator())->translate(['a' => 'cancel'], $results));
+    }
+
     public function test_results_are_returned_as_one_payload(): void
     {
         $request = (new ToolResultsRequest([new ToolCall('browser', 'a'), new ToolCall('browser', 'b')]))->withId(4);
@@ -128,7 +136,7 @@ class NativeInputTranslatorTest extends TestCase
     public function test_invalid_native_decisions_are_rejected(mixed $decision): void
     {
         $this->expectException(InputTranslationException::class);
-        $this->expectExceptionMessage("A decision must be 'approve', 'reject', or ['reject', reason].");
+        $this->expectExceptionMessage("A decision must be 'approve', 'reject', ['reject', reason] or 'cancel'.");
 
         (new ApprovalTranslator())->translate(['a' => $decision], $this->approvalRequest());
     }
@@ -136,7 +144,7 @@ class NativeInputTranslatorTest extends TestCase
     public function test_one_invalid_decision_rejects_the_whole_delivery(): void
     {
         $this->expectException(InputTranslationException::class);
-        $this->expectExceptionMessage("A decision must be 'approve', 'reject', or ['reject', reason].");
+        $this->expectExceptionMessage("A decision must be 'approve', 'reject', ['reject', reason] or 'cancel'.");
 
         (new ApprovalTranslator())->translate(['a' => 'approve', 'b' => 'yes'], $this->approvalRequest());
     }

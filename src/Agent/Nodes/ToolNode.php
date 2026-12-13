@@ -30,6 +30,7 @@ use NeuronAI\Tools\ToolCall;
 use NeuronAI\Tools\ToolInterface;
 use NeuronAI\Tools\ToolOutput;
 use NeuronAI\Tools\ToolRegistry;
+use NeuronAI\Workflow\Events\StopEvent;
 use NeuronAI\Workflow\Interrupt\WorkflowInterrupt;
 use NeuronAI\Workflow\Node;
 use Throwable;
@@ -39,6 +40,7 @@ use function array_filter;
 use function array_key_exists;
 use function array_values;
 use function count;
+use function in_array;
 use function is_array;
 use function is_string;
 use function json_encode;
@@ -52,7 +54,8 @@ use const JSON_PRETTY_PRINT;
  *
  * The gate asks each tool whether it requires approval and durably accumulates
  * decisions across deliveries. A tool runs only when explicitly approved;
- * an incomplete set re-suspends until every gated call has a decision.
+ * an incomplete set re-suspends until every gated call has a decision, and
+ * a cancel ends the turn before any call of the batch runs.
  *
  * The ToolCallMessage is written before any tool runs, a gated cycle's before
  * it suspends, and the ToolResultMessage as soon as the batch settles, so the
@@ -81,16 +84,20 @@ class ToolNode extends Node implements AgentNodeInterface
      * @throws ToolRunsExceededException
      * @throws Throwable
      */
-    public function __invoke(ToolCallEvent $event, AgentState $state, AgentResources $resources): AIInferenceEvent|AwaitToolResultsEvent|Generator
+    public function __invoke(ToolCallEvent $event, AgentState $state, AgentResources $resources): AIInferenceEvent|AwaitToolResultsEvent|StopEvent|Generator
     {
         $calls = $event->toolCallMessage->getToolCalls();
         $this->assertUniqueCallIds(array_filter($calls, fn (ToolCall $call): bool => $call->isDeferred()));
 
-        $this->resolveToolApprovals($event->toolCallMessage, $state, $resources);
+        $canceled = $this->resolveToolApprovals($event->toolCallMessage, $state, $resources);
 
         // Written before any tool runs, so a failure from here on leaves the call in
         // history and the next run answers it. A gated cycle wrote it before suspending.
         $this->addToChatHistory($resources->history, $state, $event->toolCallMessage);
+
+        if ($canceled) {
+            return yield from $this->settleCanceledBatch($calls, $event->toolCallMessage->getId(), $state, $resources);
+        }
 
         $executed = yield from $this->executeLocalTools($calls, $event->toolCallMessage->getId(), $state, $resources->tools);
         $deferred = $this->filterDeferredCalls($calls);
@@ -134,7 +141,7 @@ class ToolNode extends Node implements AgentNodeInterface
     }
 
     /**
-     * @return bool Whether this cycle required approval.
+     * @return bool Whether the decisions canceled the batch.
      * @throws ToolException
      * @throws WorkflowException
      * @throws WorkflowInterrupt
@@ -167,6 +174,12 @@ class ToolNode extends Node implements AgentNodeInterface
                 'approval.' . $round++,
                 fn (): array => $this->interrupt($this->buildApprovalRequest($gated, $resources->tools)) ?? [],
             );
+
+            // A cancel wins over every other decision of its delivery: nothing will run.
+            if (in_array('cancel', $decisions, true)) {
+                return true;
+            }
+
             $this->applyDecisions($decisions, $gated);
         }
 
@@ -176,7 +189,40 @@ class ToolNode extends Node implements AgentNodeInterface
             }
         }
 
-        return true;
+        return false;
+    }
+
+    /**
+     * No call of a canceled batch has run: the gate holds them all until every
+     * decision is in. The run stops without asking the model, since nobody
+     * waits for its answer, and the next turn finds the batch answered.
+     *
+     * @param ToolCall[] $calls
+     * @param string $messageId The ToolCallMessage holding the calls, carried by their chunks.
+     * @return Generator<int, ToolCallChunk|ToolResultChunk, mixed, StopEvent>
+     * @throws WorkflowException
+     */
+    protected function settleCanceledBatch(array $calls, string $messageId, AgentState $state, AgentResources $resources): Generator
+    {
+        foreach ($calls as $call) {
+            $call->setResult($this->canceledResult($call));
+            yield new ToolCallChunk($messageId, $call);
+            yield new ToolResultChunk($call);
+        }
+
+        // Memoized, so a replayed step writes the same result instead of a second one.
+        $result = $this->memoize('tool.result', fn (): ToolResultMessage => new ToolResultMessage(array_values($calls)));
+        $this->addToChatHistory($resources->history, $state, $result);
+
+        return new StopEvent();
+    }
+
+    /**
+     * What the model reads on a later turn for a call of a canceled batch.
+     */
+    protected function canceledResult(ToolCall $call): string|ToolOutput
+    {
+        return ToolOutput::error('The call was canceled before it ran.');
     }
 
     /**
