@@ -111,6 +111,8 @@ abstract class Node implements NodeInterface
      * @template T
      * @param Closure(): T $operation
      * @return T
+     * @throws WorkflowException
+     * @throws WorkflowRefusedException
      */
     protected function memoize(string $name, Closure $operation): mixed
     {

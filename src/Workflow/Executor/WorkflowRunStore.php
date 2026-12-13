@@ -138,6 +138,9 @@ final class WorkflowRunStore
         return $this->control instanceof WorkflowControl;
     }
 
+    /**
+     * @throws WorkflowException
+     */
     public function replaceControl(WorkflowControl $control): void
     {
         $this->commit([], $control);
@@ -145,6 +148,7 @@ final class WorkflowRunStore
 
     /**
      * @throws WorkflowRefusedException
+     * @throws WorkflowException
      */
     public function commitStep(StepResult $step, ?WorkflowControl $control = null): void
     {
@@ -153,6 +157,7 @@ final class WorkflowRunStore
 
     /** The suspended run's state, committed together with its suspension.
      * @throws WorkflowRefusedException
+     * @throws WorkflowException
      */
     public function commitCheckpoint(WorkflowState $checkpoint, WorkflowControl $control): void
     {
@@ -163,6 +168,7 @@ final class WorkflowRunStore
      * The retained terminal state, committed together with its completion.
      *
      * @throws WorkflowRefusedException
+     * @throws WorkflowException
      */
     public function commitOutcome(WorkflowState $outcome, WorkflowControl $control): void
     {
@@ -233,6 +239,7 @@ final class WorkflowRunStore
 
     /**
      * @throws WorkflowRefusedException
+     * @throws WorkflowException
      */
     public function memo(string $stepId, string $name, Closure $operation): mixed
     {
@@ -251,6 +258,8 @@ final class WorkflowRunStore
     /**
      * Renews the lease once half of it has passed and writes nothing before,
      * so a long node can call it on every iteration of a loop.
+     *
+     * @throws WorkflowException
      */
     public function heartbeat(): void
     {
@@ -326,7 +335,7 @@ final class WorkflowRunStore
         $committed = $this->serializeRecords($records);
         $writes = $committed;
         $controlSnapshot = $this->expectedControlValue();
-        if ($control instanceof \NeuronAI\Workflow\Executor\WorkflowControl && $control !== $this->control) {
+        if ($control instanceof WorkflowControl && $control !== $this->control) {
             $controlSnapshot = $this->serializer->serialize($control);
             $writes[self::CONTROL_KEY] = $controlSnapshot;
         }
