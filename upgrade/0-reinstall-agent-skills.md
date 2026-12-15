@@ -105,11 +105,22 @@ Decision rules:
    of the eight names. If the developer wants to keep the global set, do not touch it.
 
 If `npx skills` cannot run in this environment, do the removal with the `rm -rf` pass from item 2.
-Then ask the developer to run the Step 2 command.
+Then, if Step 2 uses the skills CLI, ask the developer to run its command.
 
 ### Step 2: Install the 4.x set
 
-Find each situation in the table that applies to you, and run its command:
+The 4.x set can be installed in three ways. Use the first that applies to this project, and only
+that one, or the coding agent gets every skill twice:
+
+1. Symfony AI Mate, when `mate/extensions.php` exists. Mate installs the skills as `mate-neuron-*`
+   on every Composer install or update, so the update to 4.x already did it. If
+   `vendor/bin/mate skills:list` lists no `mate-neuron-*` skill, run `vendor/bin/mate discover`.
+2. Laravel Boost, when `boost.json` exists. Add `neuron-core/neuron-ai` to the `packages` list in
+   `boost.json` and run `php artisan boost:update`. Add `@php artisan boost:update --ansi` to the
+   `post-update-cmd` scripts in `composer.json` if it is not there, so later updates refresh the
+   skills. If `php artisan boost:list-skills` lists no `neuron-*` skill, use the skills CLI instead.
+3. The skills CLI, in every other project. Find each situation in the table that applies to you,
+   and run its command:
 
 | 3.x set found | Command |
 |---|---|
@@ -122,8 +133,13 @@ names. For example, `-a claude-code windsurf` covers `.claude/skills` and `.wind
 `.agents/skills` serves `codex`, `cursor`, `gemini-cli`, `github-copilot` and `opencode`. Keep `-a`
 and its names at the end of the command.
 
+With Mate or Boost, the table still decides the global set. If the developer agreed to replace it,
+also run `npx skills add ./vendor/neuron-core/neuron-ai/skills -g -y`, and report that this project
+now gets the 4.x skills twice: from the global set and from Mate or Boost. If the developer kept it,
+report that the global 3.x skills remain and will keep suggesting 3.x APIs.
+
 Laravel and Symfony apps get `neuron-laravel-integration` and `neuron-symfony-integration` from the
-same set.
+same set, with a `mate-` prefix when Mate installs them.
 
 ### Step 3: Update instruction files
 
@@ -135,8 +151,9 @@ Stop here. Report to the developer what was removed and installed, and ask them 
 coding-agent session. Continue with guide 1 in that new session. Agents discover skills when a
 session starts. Any 3.x skill text already loaded describes APIs that the following guides remove.
 
-Also tell the developer to re-run the Step 2 command, with the same `-g` or `-a` flags, after every
-future Neuron update. Composer does not refresh the installed copies.
+If the skills CLI installed a set, in the project or globally, also tell the developer to re-run its
+Step 2 command, with the same `-g` or `-a` flags, after every future Neuron update. Composer does
+not refresh those copies. Mate and Boost refresh theirs on every Composer update.
 
 ## Checklist
 
@@ -151,5 +168,7 @@ future Neuron update. Composer does not refresh the installed copies.
 - `grep -nE '"neuron-(agent-builder|workflow-architect|tool-creator|rag-specialist|test-engineer|evaluation-engineer|debugger)"' skills-lock.json 2>/dev/null`
   prints nothing.
 - Search 4 prints nothing.
+- The project set was installed in one way only: Mate, Boost or the skills CLI. With Boost,
+  `post-update-cmd` runs `@php artisan boost:update --ansi`.
 - Global skills were removed only with the developer's approval. If they were kept, the report says so.
 - The developer was asked to start a new session, and guide 1 runs in that session.
