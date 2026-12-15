@@ -111,6 +111,13 @@
         "symfony/mercure": "Mercure streaming channel (^0.8 for hubs speaking Mercure protocol 1.0).",
         "symfony/process": "PDF text extraction in PdfReader, which runs the pdftotext binary."
     },
+    "extra": {
+        "ai-mate": {
+            "skills": [
+                "skills"
+            ]
+        }
+    },
     "config": {
         "sort-packages": true,
         "allow-plugins": {
