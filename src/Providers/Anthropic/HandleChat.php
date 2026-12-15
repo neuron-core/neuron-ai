@@ -15,8 +15,6 @@ use NeuronAI\Exceptions\ProviderException;
 use NeuronAI\HttpClient\HttpRequest;
 use NeuronAI\Providers\ProviderResponse;
 
-use function count;
-
 trait HandleChat
 {
     /**
