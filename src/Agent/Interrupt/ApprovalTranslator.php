@@ -12,6 +12,7 @@ use function array_is_list;
 use function count;
 use function is_array;
 use function is_string;
+use function in_array;
 
 /** Translates native decisions keyed by tool call ID. */
 class ApprovalTranslator extends ToolInputTranslator
@@ -23,7 +24,7 @@ class ApprovalTranslator extends ToolInputTranslator
     public function translate(array $payload, InterruptRequest $request): array
     {
         foreach ($payload as $decision) {
-            if ($decision === 'approve' || $decision === 'reject' || $decision === 'cancel') {
+            if (in_array($decision, ['approve', 'reject', 'cancel'], true)) {
                 continue;
             }
             if (!is_array($decision) || !array_is_list($decision) || count($decision) !== 2

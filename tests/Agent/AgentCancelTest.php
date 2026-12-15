@@ -92,7 +92,7 @@ class AgentCancelTest extends TestCase
     {
         $result = $call->getResult();
 
-        $this->assertMatchesRegularExpression('/cancel/i', $result instanceof ToolOutput ? $result->getText() : (string) $result);
+        $this->assertMatchesRegularExpression('/cancel/i', $result instanceof ToolOutput ? $result->getText() : $result);
     }
 
     /**
