@@ -206,15 +206,17 @@ class SentenceTextSplitter extends AbstractSplitter
     protected function splitLongSentence(array $words, array $previousWords = []): array
     {
         $chunks = [];
+        $offset = 0;
+        $wordCount = count($words);
 
-        while ($words !== []) {
+        while ($offset < $wordCount) {
             $overlapCount = min($this->overlapWords, count($previousWords));
             $overlap = $overlapCount > 0 ? array_slice($previousWords, -$overlapCount) : [];
-            $newWords = array_slice($words, 0, $this->maxWords - count($overlap));
+            $newWords = array_slice($words, $offset, $this->maxWords - count($overlap));
             $currentChunk = array_merge($overlap, $newWords);
 
             $chunks[] = $currentChunk;
-            $words = array_slice($words, count($newWords));
+            $offset += count($newWords);
             $previousWords = $currentChunk;
         }
 
