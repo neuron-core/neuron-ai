@@ -1,4 +1,4 @@
-# Upgrade: SQL toolkits: read-only select tools, write-tool results, schema-tool hooks
+# Upgrade: SQL toolkits: read-only select tools, write-tool rules and results, schema-tool hooks
 
 ## Summary
 
@@ -7,7 +7,8 @@ This guide applies to applications that use `MySQLToolkit`, `PGSQLToolkit` or th
 
 The select tools no longer inspect SQL with regular expressions. Each query runs alone in a
 `START TRANSACTION READ ONLY` that is always rolled back, so the database enforces read-only access; only a few text
-rules remain (Case 3). The write tools report errors and generated keys differently, and the schema tools lost `getConstraints()`.
+rules remain (Case 3). The write tools run only one `INSERT`, `UPDATE` or `DELETE` per call (Case 7) and report errors and
+generated keys differently, and the schema tools lost `getConstraints()`.
 
 Unchanged: tool names, the constructors (`PDO $pdo`, plus `?array $tables = null` on the schema tools, so subclass
 constructors keep calling `parent::__construct()` with the same arguments), and successful select results (an array
@@ -29,8 +30,12 @@ The toolkits store no data, so nothing stored with 3.x needs migrating.
 | A select tool on a SQLite PDO ran the query | `PDOException` on every call (SQLite has no `START TRANSACTION READ ONLY`) |
 | MySQL select, protected: `$forbiddenStatements`, `validateReadOnly()`, `sanitizeQuery()`, `containsKeyword()` | Removed. New protected members: `refusal(string $query): ?string`, `beginReadOnlyTransaction()`, `fetchRows(string $query, array $parameters): array`, `$fileAccessKeywords` (kept: `$allowedStatements`, `getFirstKeyword()`) |
 | PostgreSQL select, protected: `$forbiddenPatterns`, `$allowedPatterns`, `validateReadOnlyQuery()`, `removeComments()`, `performAdditionalSecurityChecks()`, `splitStatements()`, `validateSingleStatement()` | Removed. New protected members: `$allowedStatements`, `getFirstKeyword()`, `refusal(string $query): ?string`, `beginReadOnlyTransaction()`, `fetchRows(string $query, array $parameters): array`, const `READ_ONLY_VIOLATION` |
+| `MySQLWriteTool` / `PGSQLWriteTool` ran any statement: `CREATE`, `ALTER`, `DROP`, `TRUNCATE`, `GRANT`, `COPY`, `LOAD DATA`, `REPLACE`, `MERGE`, `CALL`, `SET`, `WITH`, `SELECT` | `ToolOutput::error()` for anything but `INSERT`, `UPDATE` or `DELETE` (protected `$allowedStatements`) |
+| Write tools: a leading comment or several statements per call accepted (MySQL ran every statement of `INSERT …; DROP TABLE …`) | Refused, as in the select tools: nothing but whitespace before the first keyword, a `;` only at the very end |
+| Write tools, protected: no statement rules | New: `$allowedStatements`, `refusal(string $query): ?string`, `getFirstKeyword()` |
 | `MySQLWriteTool::__invoke(): string`; `PDOException` thrown, or the string `"Error executing query: …"` | `__invoke(): string\|ToolOutput`; both are `ToolOutput::error()` |
 | `MySQLWriteTool` success: `"… row(s) affected. Last insert ID: N"` (only for queries starting with `INSERT`) | `"… row(s) affected. First generated ID: N."` whenever the statement generated an AUTO_INCREMENT value |
+| `PGSQLWriteTool::__invoke(): string` | `__invoke(): string\|ToolOutput`: a refused query is `ToolOutput::error()`; database errors still throw `PDOException` |
 | `PGSQLWriteTool` success: `"… row(s) affected. Last insert ID: N"` | No ID: the query needs `RETURNING`, whose rows are appended as `" Returned rows: [JSON]"` (both write tools append it when the statement returns rows) |
 | `MySQLSchemaTool` / `PGSQLSchemaTool`: protected `getConstraints()`; `formatForLLM()` received `$structure['constraints']` | Removed; `$structure` has only `tables`, `relationships`, `indexes` |
 
@@ -54,7 +59,9 @@ grep -rniE 'sqlite' --include='phpunit.xml*' --include='.env*' --include='*.php'
 # 7. MySQL identifiers or prompt text containing file-access keywords
 grep -rniE 'outfile|dumpfile|load_file' --exclude-dir=vendor --exclude-dir=node_modules --exclude-dir=.git .
 # 8. Queries in prompts or fixtures that start with a comment
-grep -rniE '/\*.*\*/ *(select|with|show|explain|describe)\b' --exclude-dir=vendor --exclude-dir=node_modules --exclude-dir=.git .
+grep -rniE '/\*.*\*/ *(select|with|show|explain|describe|insert|update|delete)\b' --exclude-dir=vendor --exclude-dir=node_modules --exclude-dir=.git .
+# 9. Statements other than INSERT, UPDATE or DELETE that an agent may send to a write tool
+grep -rniE '\b(create|alter|drop|truncate|rename)\s+(table|index|view|schema)\b|\bgrant\s|\breplace\s+into\b|\bmerge\s+into\b|\bload\s+data\b|\bcall\s+\w+\(' --exclude-dir=vendor --exclude-dir=node_modules --exclude-dir=.git .
 ```
 
 Follow the hits:
@@ -62,7 +69,8 @@ Follow the hits:
 - Search 1: open every `extends` of a select, write or schema tool (Cases 2, 5 and 6), every call site that invokes a
   tool or reads its result (Cases 1 and 5), and every place a toolkit is built: note which PDO it receives
   (`DB::connection()->getPdo()`, a container service) for Case 4.
-- Searches 2, 4, 8: keep only hits related to the SQL tools or to an agent that has them.
+- Searches 2, 4, 8, 9: keep only hits related to the SQL tools or to an agent that has them (for search 9: an agent
+  with a write tool, in its prompts, few-shot examples, fixtures or tests).
 - Search 7: keep the table and column names of the database a MySQL select tool reads (migrations, models, SQL dumps)
   and any prompt text. If that database's schema is not defined in this repository, ask the developer whether any of
   its table or column names contains `outfile`, `dumpfile` or `load_file`.
@@ -288,12 +296,12 @@ Also:
 
 ### Case 3: Prompts, examples and fixtures that shape the model's queries
 
-The select tools refuse (with a message telling the model what to change):
+The select and write tools refuse (with a message telling the model what to change):
 
-- anything but whitespace before the first keyword, including a `/* … */` or `--` comment (both tools; a comment may
+- anything but whitespace before the first keyword, including a `/* … */` or `--` comment (all four tools; a comment may
   follow the keyword);
 - a `;` anywhere but at the very end: one statement per call, values containing `;` go in `parameters`
-  (this matters mostly for MySQL prompts: 3.x `PGSQLSelectTool` already refused values containing `;`);
+  (this matters mostly for MySQL prompts and for write prompts: 3.x `PGSQLSelectTool` already refused values containing `;`);
 - MySQL only: `OUTFILE`, `DUMPFILE` or `LOAD_FILE` anywhere in the query, as a substring.
 
 Before (3.x):
@@ -405,6 +413,7 @@ if (preg_match('/Last insert ID: (\d+)/', $result, $matches) === 1) {
 After (4.x):
 
 ```php
+use NeuronAI\Tools\ToolOutput;
 use NeuronAI\Tools\Toolkits\PGSQL\PGSQLWriteTool;
 
 $orderId = null;
@@ -412,7 +421,10 @@ $result = PGSQLWriteTool::make($pdo)(
     'INSERT INTO orders (total) VALUES (:total) RETURNING id',
     [['name' => 'total', 'value' => '10']]
 );
-if (preg_match('/ Returned rows: (.*)$/s', $result, $matches) === 1) {
+// PGSQLWriteTool returns a ToolOutput only for a refused query
+if ($result instanceof ToolOutput) {
+    $logger->error($result->getText());
+} elseif (preg_match('/ Returned rows: (.*)$/s', $result, $matches) === 1) {
     $orderId = (int) json_decode($matches[1], true, flags: JSON_THROW_ON_ERROR)[0]['id'];
 }
 ```
@@ -420,17 +432,18 @@ if (preg_match('/ Returned rows: (.*)$/s', $result, $matches) === 1) {
 1. `MySQLWriteTool`: replace `catch (PDOException)` and `"Error executing query"` checks with the `ToolOutput`
    check; parse `First generated ID: (\d+)\.` instead of `Last insert ID: (\d+)`. The same applies to
    `getResult()` readers and test assertions on `mysql_write_query` results.
-2. `PGSQLWriteTool`: errors still escape as `PDOException` (keep those catches). Code, prompts or fixtures that
+2. `PGSQLWriteTool`: errors still escape as `PDOException` (keep those catches); a refused query (Case 7) returns
+   `ToolOutput::error()`, so check `instanceof ToolOutput` before reading the text. Code, prompts or fixtures that
    relied on `Last insert ID` use a `RETURNING` clause and read the JSON after `Returned rows: `. When the model
    writes the query, update prompt text that mentions `Last insert ID`; the tool's own description already asks for
    `RETURNING`.
 3. Assertions on the exact success text: the MySQL ID suffix now ends with `.`, and both tools append
    `Returned rows: [JSON]` when the statement returns rows.
-4. A `MySQLWriteTool` subclass that overrides `__invoke()` declares `: string|ToolOutput` and returns a `ToolOutput`
-   from `parent::__invoke()` unchanged. A 3.x `: string` declaration still compiles, and PHPStan does not report it,
-   but it throws `TypeError` on the first database error. Drop a `catch (PDOException)` around `parent::__invoke()`:
-   errors now come back as `ToolOutput::error()`. `PGSQLWriteTool::__invoke()` still returns `string`, so its
-   overrides need no change.
+4. A subclass of either write tool that overrides `__invoke()` declares `: string|ToolOutput` and returns a
+   `ToolOutput` from `parent::__invoke()` unchanged. A 3.x `: string` declaration still compiles, and PHPStan does not
+   report it, but it throws `TypeError` on the first refused query (and, for `MySQLWriteTool`, the first database
+   error). In a `MySQLWriteTool` subclass, drop a `catch (PDOException)` around `parent::__invoke()`: errors now come
+   back as `ToolOutput::error()`. Keep it in a `PGSQLWriteTool` subclass.
 
 ```php
 use NeuronAI\Tools\ToolOutput;
@@ -524,23 +537,65 @@ If the subclass overrode `getConstraints()` with its own query, move that body i
 `table_schema = current_schema() AND constraint_type IN ('UNIQUE', 'CHECK')` (plus `table_name = ANY(...)` for
 `$tables`), and its keys are lowercase (`constraint_name`, `table_name`, `constraint_type`).
 
+### Case 7: Agents that send other statements to a write tool
+
+Both write tools accept only `INSERT`, `UPDATE` and `DELETE`. Anything else returns `ToolOutput::error()` naming the
+allowed keywords, and the model tries again or gives up: schema changes (`CREATE`, `ALTER`, `DROP`, `TRUNCATE`,
+`RENAME`), `GRANT`, `COPY`, `LOAD DATA`, `CALL`, `SET`, MySQL `REPLACE`, PostgreSQL `MERGE`, and data-modifying
+statements that start with `WITH`.
+
+For every agent whose prompts, examples, fixtures or tests (search 9) expect one of these statements through a write
+tool, report it to the developer and ask which they prefer:
+
+- rewrite the statement as one of the three: MySQL `REPLACE INTO` becomes `INSERT … ON DUPLICATE KEY UPDATE`,
+  PostgreSQL `MERGE` becomes `INSERT … ON CONFLICT … DO UPDATE`, `WITH … DELETE` becomes a `DELETE` with a subquery;
+- move schema changes out of the agent, into migrations;
+- a subclass that widens `$allowedStatements`, registered in place of the built-in tool.
+
+The subclass hands the model more power: recommend it only together with a database user limited to what the agent
+needs (see Recommend to the developer).
+
+```php
+use NeuronAI\Tools\Toolkits\PGSQL\PGSQLToolkit;
+use NeuronAI\Tools\Toolkits\PGSQL\PGSQLWriteTool;
+
+class UpsertWriteTool extends PGSQLWriteTool
+{
+    protected array $allowedStatements = ['INSERT', 'UPDATE', 'DELETE', 'MERGE'];
+}
+
+PGSQLToolkit::make($pdo)
+    ->exclude([PGSQLWriteTool::class])
+    ->add(UpsertWriteTool::make($pdo));
+```
+
+Keep entries uppercase. Code that relied on a leading comment or on several statements per call follows Case 3.
+
 ## Recommend to the developer (do not apply)
 
 A read-only transaction does not limit what the connection's user can read, and it does not stop statements that do
 not write: sleeps, file reads for privileged users, or ending other sessions of the same user. The schema tools'
 `$tables` list only limits what the model sees. Recommend a dedicated connection for the SQL toolkit whose database
-user can only `SELECT` the tables the agent needs, with a statement timeout. Creating users, changing grants and
-editing connection settings are the developer's decision: do not do any of it without their explicit approval.
+user can only `SELECT` the tables the agent needs, with a statement timeout.
+
+The write tools' statement rules are not a boundary either: an `UPDATE` or `DELETE` reaches every row the
+connection's user can write, and a statement can call any function that user may execute. When an agent keeps a
+write tool, recommend a user that does not own the tables and holds only the grants the agent needs (it then cannot
+`DROP`, `ALTER`, `TRUNCATE` or `GRANT`), and a human approval before each write:
+`->with(MySQLWriteTool::class, fn (MySQLWriteTool $tool): ToolInterface => $tool->requireApproval())` on the toolkit.
+
+Creating users, changing grants, editing connection settings and turning on approval are the developer's decision:
+do not do any of it without their explicit approval.
 
 ## Checklist
 
-- Every reader of select-tool or `MySQLWriteTool` results checks `instanceof ToolOutput && isError()` (or
-  `instanceof ToolOutput` for `MySQLWriteTool`); no `isset($r['error'])`, `is_string($r)`,
+- Every reader of select-tool or write-tool results checks `instanceof ToolOutput && isError()` (or
+  `instanceof ToolOutput` for the write tools); no `isset($r['error'])`, `is_string($r)`,
   `'rejected for security reasons'` or `'Error executing query'` checks remain for these tools.
 - No `catch (PDOException)` wraps only a `MySQLWriteTool` call; catches around both select tools and `PGSQLWriteTool`
   are kept.
 - Every `__invoke()` override of a select tool declares `: array|ToolOutput` (not `string|array` or `array`), and every
-  `__invoke()` override of `MySQLWriteTool` declares `: string|ToolOutput`. Overrides return `ToolOutput::error()` for
+  `__invoke()` override of a write tool declares `: string|ToolOutput`. Overrides return `ToolOutput::error()` for
   their own refusals and call `parent::__invoke()`.
 - Search 3 finds nothing related to the SQL tools: no removed members, no `getConstraints()` calls or overrides, no
   `$structure['constraints']`.
@@ -548,6 +603,9 @@ editing connection settings are the developer's decision: do not do any of it wi
 - No code, prompt or fixture parses `Last insert ID`; MySQL readers parse `First generated ID: N.`, PostgreSQL
   readers use `RETURNING` and `Returned rows: `.
 - No prompt, example or fixture starts a query with a comment or sends several statements in one call.
+- No prompt, example or fixture expects a write tool to run anything but `INSERT`, `UPDATE` or `DELETE`, unless the
+  developer chose a subclass that widens `$allowedStatements` (Case 7).
 - Reported to the developer: transaction and test-suite sites (including SQLite test connections and catch-all tool
   error handlers), MySQL identifiers containing `outfile`/`dumpfile`/`load_file`, the server-version check, and the
-  dedicated least-privilege connection. Nothing was created or changed on the database side.
+  dedicated least-privilege connection (for the write tools too, with the approval gate), and the agents that sent
+  other statements to a write tool. Nothing was created or changed on the database side.

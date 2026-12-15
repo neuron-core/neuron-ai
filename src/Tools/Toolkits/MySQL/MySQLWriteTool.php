@@ -16,20 +16,31 @@ use PDO;
 use PDOException;
 use ReflectionException;
 
+use function implode;
+use function in_array;
 use function json_encode;
+use function preg_match;
 use function str_starts_with;
+use function strtoupper;
 
 use const JSON_INVALID_UTF8_SUBSTITUTE;
 use const JSON_THROW_ON_ERROR;
 
 /**
+ * The text rules keep the tool to the statements its description names. They are
+ * not the security boundary: an UPDATE or DELETE still reaches every row the
+ * connection's user can write, and any function that user may call. The user's
+ * privileges are what limit the damage.
+ *
  * @method static static make(PDO $pdo)
  */
 class MySQLWriteTool extends Tool
 {
+    protected array $allowedStatements = ['INSERT', 'UPDATE', 'DELETE'];
+
     protected string $name = 'mysql_write_query';
 
-    protected ?string $description = 'Use this tool to perform write operations against the MySQL database (e.g. INSERT, UPDATE, DELETE).';
+    protected ?string $description = 'Use this tool to perform write operations against the MySQL database: one INSERT, UPDATE or DELETE statement per call.';
 
     public function __construct(protected PDO $pdo)
     {
@@ -69,6 +80,11 @@ class MySQLWriteTool extends Tool
      */
     public function __invoke(string $query, ?array $parameters = []): string|ToolOutput
     {
+        $refusal = $this->refusal($query);
+        if ($refusal !== null) {
+            return ToolOutput::error($refusal);
+        }
+
         try {
             $statement = $this->pdo->prepare($query);
 
@@ -102,5 +118,26 @@ class MySQLWriteTool extends Tool
         }
 
         return $output;
+    }
+
+    protected function refusal(string $query): ?string
+    {
+        if (!in_array($this->getFirstKeyword($query), $this->allowedStatements, true)) {
+            return 'Start the query with one of these keywords, with nothing before it: ' . implode(', ', $this->allowedStatements) . '.';
+        }
+
+        if (preg_match('/;(?!\s*\z)/', $query) === 1) {
+            return "Send one statement per call. Pass values that contain ';' as parameters.";
+        }
+
+        return null;
+    }
+
+    protected function getFirstKeyword(string $query): string
+    {
+        if (preg_match('/^\s*(\w+)/', $query, $matches)) {
+            return strtoupper($matches[1]);
+        }
+        return '';
     }
 }

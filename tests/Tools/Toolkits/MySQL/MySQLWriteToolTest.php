@@ -17,6 +17,10 @@ class MySQLWriteToolTest extends TestCase
 {
     use PhpWarningsAsExceptions;
 
+    protected const STATEMENT_TYPE = 'Start the query with one of these keywords, with nothing before it: INSERT, UPDATE, DELETE.';
+
+    protected const ONE_STATEMENT = "Send one statement per call. Pass values that contain ';' as parameters.";
+
     protected PDO $pdo;
 
     protected ?MySQLSandbox $sandbox = null;
@@ -43,6 +47,81 @@ class MySQLWriteToolTest extends TestCase
         $this->assertSame(['Ada'], $this->names());
     }
 
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function writeSpellingProvider(): iterable
+    {
+        yield 'lowercase' => ['delete from users where id = 1'];
+        yield 'leading whitespace and newlines' => ["\n\t  UPDATE users SET name = 'x' WHERE id = 1"];
+        yield 'trailing semicolon' => ["INSERT INTO users (name) VALUES ('x');"];
+        yield 'comment after the keyword' => ["INSERT /* agent */ INTO users (name) VALUES ('x')"];
+        yield 'keyword glued to a quoted identifier' => ['DELETE FROM"users"'];
+    }
+
+    #[DataProvider('writeSpellingProvider')]
+    public function test_write_statements_run_in_any_spelling(string $query): void
+    {
+        $result = (new MySQLWriteTool($this->pdo))($query);
+
+        $this->assertIsString($result);
+        $this->assertStringStartsWith('Query executed successfully.', $result);
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function otherStatementTypeProvider(): iterable
+    {
+        yield 'drop' => ['DROP TABLE users'];
+        yield 'truncate' => ['TRUNCATE users'];
+        yield 'alter' => ['ALTER TABLE users ADD c int'];
+        yield 'rename' => ['RENAME TABLE users TO old_users'];
+        yield 'create table' => ['CREATE TABLE t (id int)'];
+        yield 'grant' => ['GRANT ALL ON *.* TO current_user'];
+        yield 'create user' => ["CREATE USER 'evil'@'%'"];
+        yield 'load data' => ["LOAD DATA INFILE '/etc/passwd' INTO TABLE users"];
+        yield 'select into outfile' => ["SELECT * FROM users INTO OUTFILE '/tmp/users.csv'"];
+        yield 'replace' => ["REPLACE INTO users (id, name) VALUES (1, 'x')"];
+        yield 'call' => ['CALL cleanup()'];
+        yield 'set global' => ['SET GLOBAL local_infile = 1'];
+        yield 'lock' => ['LOCK TABLES users WRITE'];
+        yield 'common table expression' => ['WITH ids AS (SELECT 1) DELETE FROM users'];
+        yield 'lowercase drop' => ['drop table users'];
+        yield 'drop after whitespace' => ["\n\t DROP TABLE users"];
+        yield 'drop hidden after a block comment' => ['/* INSERT */ DROP TABLE users'];
+        yield 'drop hidden after a line comment' => ["-- INSERT\nDROP TABLE users"];
+        yield 'drop hidden in an executable comment' => ['/*! DROP TABLE users */'];
+        yield 'leading comment before a write' => ["/* agent */ INSERT INTO users (name) VALUES ('x')"];
+        yield 'empty' => [''];
+        yield 'comment only' => ['/* INSERT */'];
+    }
+
+    #[DataProvider('otherStatementTypeProvider')]
+    public function test_other_statement_types_never_reach_the_database(string $query): void
+    {
+        $this->assertError(self::STATEMENT_TYPE, (new MySQLWriteTool($this->untouchedConnection()))($query));
+    }
+
+    /**
+     * @return iterable<string, array{string}>
+     */
+    public static function secondStatementProvider(): iterable
+    {
+        yield 'drop after a write' => ["INSERT INTO users (name) VALUES ('x'); DROP TABLE users"];
+        yield 'drop after a commented semicolon' => ['DELETE FROM users WHERE id = 1 /* ; */; DROP TABLE users'];
+        yield 'drop in an executable comment after a write' => ['DELETE FROM users WHERE id = 1 /*!; DROP TABLE users */'];
+        yield 'chained writes' => ['DELETE FROM users; DELETE FROM orders'];
+        yield 'two trailing semicolons' => ['DELETE FROM users;;'];
+        yield 'semicolon inside a string' => ["INSERT INTO users (name) VALUES ('a;b')"];
+    }
+
+    #[DataProvider('secondStatementProvider')]
+    public function test_a_second_statement_never_reaches_the_database(string $query): void
+    {
+        $this->assertError(self::ONE_STATEMENT, (new MySQLWriteTool($this->untouchedConnection()))($query));
+    }
 
     public function test_statement_matching_no_rows_reports_zero(): void
     {
@@ -77,7 +156,7 @@ class MySQLWriteToolTest extends TestCase
      */
     public static function databaseErrorProvider(): iterable
     {
-        yield 'refused when prepared' => ["INSRT INTO users (name) VALUES ('Grace')", 'SQLSTATE[HY000]: General error: 1 near "INSRT": syntax error'];
+        yield 'refused when prepared' => ["INSERT INTO missing (name) VALUES ('Grace')", 'SQLSTATE[HY000]: General error: 1 no such table: missing'];
         yield 'refused when executed' => ["INSERT INTO users (name) VALUES ('Ada')", 'SQLSTATE[23000]: Integrity constraint violation: 19 UNIQUE constraint failed: users.name'];
     }
 
@@ -147,7 +226,7 @@ class MySQLWriteToolTest extends TestCase
 
         $this->assertSame(
             'Query executed successfully. 1 row(s) affected. First generated ID: 1.',
-            $tool("/* seed */ insert into users (name) values ('Ada')")
+            $tool("\n  insert into users (name) values ('Ada')")
         );
     }
 
@@ -191,6 +270,14 @@ class MySQLWriteToolTest extends TestCase
 
         $this->assertSame('mysql_write_query', $tool->getName());
         $this->assertSame(['query'], $tool->getRequiredProperties());
+    }
+
+    protected function untouchedConnection(): PDO
+    {
+        $pdo = $this->createMock(PDO::class);
+        $pdo->expects($this->never())->method('prepare');
+
+        return $pdo;
     }
 
     protected function assertError(string $message, mixed $result): void

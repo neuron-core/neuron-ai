@@ -243,6 +243,8 @@ class DataAnalystAgent extends Agent
 
 The select tool runs each query in a read-only transaction, so the database refuses any write. It can still read everything the connection's user can read. For production, consider giving the toolkit its own connection, with a user that can only `SELECT` the tables the agent needs and a statement timeout.
 
+To let the agent change data, keep `MySQLWriteTool` in the toolkit. It runs one `INSERT`, `UPDATE` or `DELETE` per call with the privileges of the connection's user, so an `UPDATE` or `DELETE` can reach every row that user can write. Give it a user that can only write the tables the agent needs, and consider asking a human to approve each write: `->with(MySQLWriteTool::class, fn (MySQLWriteTool $tool): ToolInterface => $tool->requireApproval())`.
+
 Ask the agent something about your database:
 
 ```php

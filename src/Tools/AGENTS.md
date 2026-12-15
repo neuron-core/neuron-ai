@@ -106,3 +106,9 @@ The text rules cover only what a read-only transaction lets through. Each must r
 Don't add comment stripping, keyword blacklists or function lists: each earlier one was bypassed wherever the check and the database parsed the query differently.
 
 What the transaction doesn't stop depends on the connection's user: reading any table it can read, file reads and other privileged functions, sleeps, ending other sessions of the same user, session-level locks. The schema tools' `$tables` allow-list limits what the model sees, not what it can read. A dedicated connection with a least-privilege user and a statement timeout closes those gaps. That is the developer's decision: recommend it, and never create database users, change grants or edit connection settings on their behalf.
+
+## SQL write tools
+
+`MySQLWriteTool` and `PGSQLWriteTool` run one `INSERT`, `UPDATE` or `DELETE` per call, on the connection as given, in no transaction of their own. They refuse with the select tools' rules and under the same constraint (refuse, never interpret SQL): the first word of the raw query must be in `$allowedStatements` and a leading comment is refused; a `;` may only be the last character. On MySQL that last rule is what stops a second statement, because PDO runs stacked statements there.
+
+The rules keep the tool to its description; they are not the boundary. An `UPDATE` or `DELETE` reaches every row the connection's user can write, and a statement can call any function that user may execute (`pg_read_file()`, `LOAD_FILE()`). A dedicated connection whose user doesn't own the tables and holds only the grants the agent needs keeps DDL, grants and file access out; `->with(MySQLWriteTool::class, fn (MySQLWriteTool $tool): ToolInterface => $tool->requireApproval())` puts a human before every write. Both are the developer's decision: recommend them, never apply them. A developer who wants the agent to run other statements widens `$allowedStatements` in a subclass.
