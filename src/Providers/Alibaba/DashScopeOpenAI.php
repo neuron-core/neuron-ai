@@ -7,7 +7,9 @@ namespace NeuronAI\Providers\Alibaba;
 use Generator;
 use NeuronAI\Chat\Messages\AssistantMessage;
 use NeuronAI\Chat\Messages\ContentBlocks\ReasoningContent;
+use NeuronAI\Chat\Messages\ContentBlocks\TextContent;
 use NeuronAI\Chat\Messages\Stream\Chunks\ReasoningChunk;
+use NeuronAI\Chat\Messages\Stream\Chunks\TextChunk;
 use NeuronAI\HttpClient\HttpClientInterface;
 use NeuronAI\Providers\OpenAI\OpenAI;
 
@@ -38,19 +40,30 @@ class DashScopeOpenAI extends OpenAI
         return $message;
     }
 
+    /**
+     * DashScope thinking models stream reasoning and answer side by side in every delta,
+     * with the inactive field carried as an empty string. Reasoning goes first so that
+     * the reasoning block stays ahead of the answer's text block in the final message.
+     * Content deltas with an empty string are skipped — they otherwise yield empty
+     * TextChunks and accumulate empty text blocks that DashScope would echo back on
+     * the next request as {"type":"text","text":""}.
+     *
+     * @return Generator<\NeuronAI\Chat\Messages\Stream\Chunks\StreamChunk>
+     */
     protected function processContentDelta(array $choice): Generator
     {
-        $reasoningContent = $choice['delta']['reasoning_content'] ?? null;
-        if ($reasoningContent !== null) {
-            $this->streamState->updateContentBlock(
-                -1,
-                new ReasoningContent($reasoningContent)
-            );
-            if ($reasoningContent !== '') {
-                yield new ReasoningChunk($this->streamState->messageId(), $reasoningContent);
-            }
-        } else {
-            yield from parent::processContentDelta($choice);
+        $reasoning = $choice['delta']['reasoning_content'] ?? '';
+
+        if ($reasoning !== '') {
+            // Index -1 keeps reasoning ahead of the answer's text block
+            $this->streamState->updateContentBlock(-1, new ReasoningContent($reasoning));
+            yield new ReasoningChunk($this->streamState->messageId(), $reasoning);
+        }
+
+        $content = $choice['delta']['content'] ?? null;
+        if ($content !== null && $content !== '') {
+            $this->streamState->updateContentBlock($choice['index'] ?? 0, new TextContent($content));
+            yield new TextChunk($this->streamState->messageId(), $content);
         }
     }
 }
