@@ -141,6 +141,37 @@ class AlibabaReasoningStreamTest extends TestCase
     }
 
     /**
+     * A thinking turn that ends in a tool call keeps its reasoning and stores no
+     * empty text block: the reasoning deltas carry content: "", and an empty text
+     * block would go back to DashScope on the next request.
+     */
+    public function test_thinking_tool_call_turn_keeps_only_reasoning(): void
+    {
+        $events = [
+            ['id' => 'msg-test', 'choices' => [['index' => 0, 'delta' => ['reasoning_content' => 'Need the tool', 'content' => '']]]],
+            [
+                'id' => 'msg-test',
+                'choices' => [[
+                    'index' => 0,
+                    'delta' => [
+                        'reasoning_content' => '',
+                        'tool_calls' => [['index' => 0, 'id' => 'call-test', 'type' => 'function', 'function' => ['name' => 'lookup', 'arguments' => '{"query":"test"}']]],
+                    ],
+                    'finish_reason' => 'tool_calls',
+                ]],
+                'usage' => ['prompt_tokens' => 3, 'completion_tokens' => 4],
+            ],
+        ];
+        $provider = new DashScopeOpenAI('test', 'model', httpClient: $this->streamClient($this->sse($events)));
+        $provider->setTools([new ToolStub('lookup')]);
+        [, $message] = $this->consumeReasoningStream($provider->stream(new UserMessage('Question')), ['Need the tool']);
+
+        $this->assertInstanceOf(ToolCallMessage::class, $message);
+        $this->assertCount(1, $message->getContentBlocks());
+        $this->assertSame('Need the tool', $message->getReasoning()?->content);
+    }
+
+    /**
      * A plain answer without any thinking — reasoning_content absent or null —
      * yields TextChunks normally and builds a text-only final message.
      */
