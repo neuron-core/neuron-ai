@@ -7,7 +7,9 @@ namespace NeuronAI\Providers\Alibaba;
 use Generator;
 use NeuronAI\Chat\Messages\AssistantMessage;
 use NeuronAI\Chat\Messages\ContentBlocks\ReasoningContent;
+use NeuronAI\Chat\Messages\ContentBlocks\TextContent;
 use NeuronAI\Chat\Messages\Stream\Chunks\ReasoningChunk;
+use NeuronAI\Chat\Messages\Stream\Chunks\TextChunk;
 use NeuronAI\HttpClient\HttpClientInterface;
 use NeuronAI\Providers\OpenAI\OpenAI;
 
@@ -39,56 +41,29 @@ class DashScopeOpenAI extends OpenAI
     }
 
     /**
-     * Process DashScope-specific delta content for tool calls (reasoning_content).
-     * Accumulates metadata and yields ReasoningChunk for real-time streaming.
+     * DashScope thinking models stream reasoning and answer side by side in every delta,
+     * with the inactive field carried as an empty string. Reasoning goes first so that
+     * the reasoning block stays ahead of the answer's text block in the final message.
+     * Content deltas with an empty string are skipped — they otherwise yield empty
+     * TextChunks and accumulate empty text blocks that DashScope would echo back on
+     * the next request as {"type":"text","text":""}.
      *
-     * @return Generator
-     */
-    protected function processToolCallDelta(array $choice): Generator
-    {
-        yield from parent::processToolCallDelta($choice);
-
-        if (isset($choice['delta']['reasoning_content'])) {
-            $reasoningContent = $choice['delta']['reasoning_content'];
-
-            $this->streamState->accumulateMetadata('reasoning_content', $reasoningContent);
-            $this->streamState->updateContentBlock(
-                -1,
-                new ReasoningContent($reasoningContent)
-            );
-
-            if ($reasoningContent !== '') {
-                yield new ReasoningChunk($this->streamState->messageId(), $reasoningContent);
-            }
-        }
-    }
-
-    /**
-     * Process DashScope-specific delta content for assistant messages (reasoning_content).
-     * Accumulates metadata and yields ReasoningChunk for real-time streaming.
-     *
-     * @return Generator
+     * @return Generator<\NeuronAI\Chat\Messages\Stream\Chunks\StreamChunk>
      */
     protected function processContentDelta(array $choice): Generator
     {
-        // Process the formal answer (content) first — this is the parent behaviour.
-        // DashScope always sends both content and reasoning_content in every delta,
-        // with one of them being an empty string. We must let the parent run
-        // regardless of reasoning_content presence so that TextChunk is yielded.
-        yield from parent::processContentDelta($choice);
+        $reasoning = $choice['delta']['reasoning_content'] ?? '';
 
-        if (isset($choice['delta']['reasoning_content'])) {
-            $reasoningContent = $choice['delta']['reasoning_content'];
+        if ($reasoning !== '') {
+            // Index -1 keeps reasoning ahead of the answer's text block
+            $this->streamState->updateContentBlock(-1, new ReasoningContent($reasoning));
+            yield new ReasoningChunk($this->streamState->messageId(), $reasoning);
+        }
 
-            $this->streamState->accumulateMetadata('reasoning_content', $reasoningContent);
-            $this->streamState->updateContentBlock(
-                -1,
-                new ReasoningContent($reasoningContent)
-            );
-
-            if ($reasoningContent !== '') {
-                yield new ReasoningChunk($this->streamState->messageId(), $reasoningContent);
-            }
+        $content = $choice['delta']['content'] ?? null;
+        if ($content !== null && $content !== '') {
+            $this->streamState->updateContentBlock($choice['index'] ?? 0, new TextContent($content));
+            yield new TextChunk($this->streamState->messageId(), $content);
         }
     }
 }
