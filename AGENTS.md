@@ -31,6 +31,7 @@ You never fight the framework: the architecture you use on day one is the same o
 | `src/StructuredOutput/` | JSON schema extraction                                        | Chat |
 | `src/HttpClient/` | HTTP client abstraction                                       | None |
 | `src/MCP/` | Model Context Protocol connector                              | HttpClient |
+| `src/A2A/` | Serves an agent to other agents over A2A (`neuron-core/a2a`)  | Agent |
 | `src/Observability/` | PSR-14 event dispatching and observers                        | Workflow |
 | `src/Console/` | CLI commands (make:*, evaluation)                             | Evaluation |
 | `src/Evaluation/` | AI evaluation framework (incl. multi-turn conversation eval)  | Agent, Chat, Workflow, Tools |
