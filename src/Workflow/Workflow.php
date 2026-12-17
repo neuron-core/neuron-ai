@@ -133,7 +133,11 @@ class Workflow implements WorkflowInterface
         return $copy->setWorkflowId($workflowId);
     }
 
-    /** Bind the instance address; a bound instance cannot change its address. */
+    /**
+     * Bind the instance address; a bound instance cannot change its address.
+     *
+     * @throws WorkflowException
+     */
     public function setWorkflowId(string $workflowId): static
     {
         $current = $this->getWorkflowId();
@@ -269,6 +273,7 @@ class Workflow implements WorkflowInterface
      *
      * @return TState
      * @throws WorkflowException
+     * @throws Throwable
      */
     public function run(?ExecutionRequest $request = null): WorkflowState
     {
@@ -319,6 +324,7 @@ class Workflow implements WorkflowInterface
      *
      * @return Generator<int, object, mixed, TState>
      * @throws WorkflowException
+     * @throws Throwable
      */
     public function events(?ExecutionRequest $request = null): Generator
     {
