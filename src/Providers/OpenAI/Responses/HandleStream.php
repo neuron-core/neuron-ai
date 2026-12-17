@@ -99,13 +99,15 @@ trait HandleStream
                      * Reasoning
                      */
                 case 'response.reasoning_summary_part.added':
-                    $content = $event['part']['text'] ?? '';
-                    $this->streamState->addContentBlock($event['item_id'], new ReasoningContent($content));
-                    if ($content !== '') {
-                        yield new ReasoningChunk($this->streamState->messageId(), $content);
+                    yield from $this->startReasoningPart($event['item_id'], $event['summary_index'] ?? 0, $event['part']['text'] ?? '');
+                    break;
+                case 'response.content_part.added':
+                    if (($event['part']['type'] ?? null) === 'reasoning_text') {
+                        yield from $this->startReasoningPart($event['item_id'], $event['content_index'] ?? 0, $event['part']['text'] ?? '');
                     }
                     break;
                 case 'response.reasoning_summary_text.delta':
+                case 'response.reasoning_text.delta':
                     $content = $event['delta'] ?? '';
                     $this->streamState->updateContentBlock($event['item_id'], $content);
                     if ($content !== '') {
@@ -171,6 +173,24 @@ trait HandleStream
 
         // Neither response.completed nor response.incomplete arrived: the stream ended early
         return $this->earlyEndResponse($stream, $this->streamState->getContentBlocks(), $this->streamState->messageId(), $this->streamState->getUsage());
+    }
+
+    /**
+     * The parts of one reasoning item build a single block. The separator
+     * between them is streamed too, so the chunks spell the stored reasoning.
+     */
+    protected function startReasoningPart(string $itemId, int $partIndex, string $text): Generator
+    {
+        if ($partIndex === 0) {
+            $this->streamState->addContentBlock($itemId, new ReasoningContent($text, $itemId));
+        } else {
+            $text = self::REASONING_PART_SEPARATOR . $text;
+            $this->streamState->updateContentBlock($itemId, $text);
+        }
+
+        if ($text !== '') {
+            yield new ReasoningChunk($this->streamState->messageId(), $text);
+        }
     }
 
     /**

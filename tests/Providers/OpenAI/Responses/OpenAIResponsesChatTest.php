@@ -86,6 +86,39 @@ class OpenAIResponsesChatTest extends TestCase
         $this->assertSame('completed', $message->stopReason());
     }
 
+    public function test_raw_reasoning_text_becomes_the_reasoning_block_over_its_summary(): void
+    {
+        $response = json_encode(['status' => 'completed', 'output' => [
+            ['type' => 'reasoning', 'id' => 'rs_1', 'summary' => [], 'content' => [['type' => 'reasoning_text', 'text' => 'Raw thinking']]],
+            ['type' => 'reasoning', 'id' => 'rs_2', 'summary' => [['type' => 'summary_text', 'text' => 'Summary']], 'content' => [['type' => 'reasoning_text', 'text' => 'Full thinking']]],
+            ['type' => 'message', 'content' => [['type' => 'output_text', 'text' => 'Answer']]],
+        ]], JSON_THROW_ON_ERROR);
+
+        $message = $this->provider($response)->chat(new UserMessage('Hi'))->message();
+
+        $blocks = $message->getContentBlocks();
+        $this->assertCount(3, $blocks);
+        $this->assertInstanceOf(ReasoningContent::class, $blocks[0]);
+        $this->assertSame(['Raw thinking', 'rs_1'], [$blocks[0]->content, $blocks[0]->id]);
+        $this->assertInstanceOf(ReasoningContent::class, $blocks[1]);
+        $this->assertSame(['Full thinking', 'rs_2'], [$blocks[1]->content, $blocks[1]->id]);
+        $this->assertSame('Answer', $message->getContent());
+    }
+
+    public function test_summary_parts_of_one_reasoning_item_join_in_one_block(): void
+    {
+        $response = json_encode(['status' => 'completed', 'output' => [
+            ['type' => 'reasoning', 'id' => 'rs_1', 'summary' => [['type' => 'summary_text', 'text' => '**Planning**'], ['type' => 'summary_text', 'text' => '**Checking**']]],
+            ['type' => 'message', 'content' => [['type' => 'output_text', 'text' => 'Answer']]],
+        ]], JSON_THROW_ON_ERROR);
+
+        $message = $this->provider($response)->chat(new UserMessage('Hi'))->message();
+
+        $this->assertCount(2, $message->getContentBlocks());
+        $this->assertSame("**Planning**\n\n**Checking**", $message->getReasoning()?->content);
+        $this->assertSame('rs_1', $message->getReasoning()->id);
+    }
+
     public function test_function_calls_become_a_tool_call_message_keyed_by_call_id(): void
     {
         $response = json_encode(['status' => 'completed', 'output' => [

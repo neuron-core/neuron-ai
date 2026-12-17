@@ -54,6 +54,69 @@ class OpenAIResponsesReasoningStreamTest extends TestCase
         $this->assertSame(4, $message->getUsage()->outputTokens);
     }
 
+    #[DataProvider('reasoning_completions')]
+    public function test_raw_reasoning_text_streams_as_reasoning_on_each_completion_path(array $fragments, array $expected, string $completion): void
+    {
+        $text = implode('', $fragments);
+        $item = ['type' => 'reasoning', 'id' => 'rs-test', 'summary' => [], 'content' => [['type' => 'reasoning_text', 'text' => $text]]];
+        $events = [
+            ['type' => 'response.output_item.added', 'item' => [...$item, 'content' => []]],
+            ['type' => 'response.content_part.added', 'item_id' => 'rs-test', 'content_index' => 0, 'part' => ['type' => 'reasoning_text', 'text' => '']],
+        ];
+        foreach ($fragments as $fragment) {
+            $events[] = ['type' => 'response.reasoning_text.delta', 'item_id' => 'rs-test', 'content_index' => 0, 'delta' => $fragment];
+        }
+        $events[] = ['type' => 'response.reasoning_text.done', 'item_id' => 'rs-test', 'content_index' => 0, 'text' => $text];
+        $events[] = ['type' => 'response.content_part.done', 'item_id' => 'rs-test', 'content_index' => 0, 'part' => ['type' => 'reasoning_text', 'text' => $text]];
+        $events[] = ['type' => 'response.output_item.done', 'item' => $item];
+        if ($completion === 'tools') {
+            $events[] = ['type' => 'response.output_item.added', 'item' => ['type' => 'function_call', 'id' => 'fc-test', 'call_id' => 'call-test', 'name' => 'lookup', 'arguments' => '']];
+            $events[] = ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc-test', 'arguments' => '{"query":"test"}'];
+        }
+        $events[] = ['type' => 'response.completed', 'response' => ['output' => [$item]]];
+        $provider = new OpenAIResponses('test', 'model', httpClient: $this->streamClient($this->sse($events)));
+        $provider->setTools([new ToolStub('lookup')]);
+
+        [, $message] = $this->consumeReasoningStream($provider->stream(new UserMessage('Question')), $expected);
+
+        $this->assertCount(1, $message->getContentBlocks());
+        $this->assertSame($text, $message->getReasoning()?->content);
+        $this->assertSame('rs-test', $message->getReasoning()->id);
+        if ($completion === 'tools') {
+            $this->assertInstanceOf(ToolCallMessage::class, $message);
+        }
+    }
+
+    #[DataProvider('completions')]
+    public function test_summary_parts_of_one_item_join_in_one_reasoning_block(string $completion): void
+    {
+        $item = ['type' => 'reasoning', 'id' => 'rs-test', 'summary' => [['type' => 'summary_text', 'text' => '**Planning**'], ['type' => 'summary_text', 'text' => '**Checking**']]];
+        $events = [
+            ['type' => 'response.reasoning_summary_part.added', 'item_id' => 'rs-test', 'summary_index' => 0, 'part' => ['type' => 'summary_text', 'text' => '']],
+            ['type' => 'response.reasoning_summary_text.delta', 'item_id' => 'rs-test', 'summary_index' => 0, 'delta' => '**Planning**'],
+            ['type' => 'response.reasoning_summary_part.added', 'item_id' => 'rs-test', 'summary_index' => 1, 'part' => ['type' => 'summary_text', 'text' => '']],
+            ['type' => 'response.reasoning_summary_text.delta', 'item_id' => 'rs-test', 'summary_index' => 1, 'delta' => '**Checking**'],
+        ];
+        if ($completion === 'tools') {
+            $events[] = ['type' => 'response.output_item.added', 'item' => ['type' => 'function_call', 'id' => 'fc-test', 'call_id' => 'call-test', 'name' => 'lookup', 'arguments' => '']];
+            $events[] = ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc-test', 'arguments' => '{"query":"test"}'];
+        }
+        $events[] = ['type' => 'response.completed', 'response' => ['output' => [$item]]];
+        $provider = new OpenAIResponses('test', 'model', httpClient: $this->streamClient($this->sse($events)));
+        $provider->setTools([new ToolStub('lookup')]);
+
+        [, $message] = $this->consumeReasoningStream($provider->stream(new UserMessage('Question')), ['**Planning**', "\n\n", '**Checking**']);
+
+        $this->assertCount(1, $message->getContentBlocks());
+        $this->assertSame("**Planning**\n\n**Checking**", $message->getReasoning()?->content);
+        $this->assertSame('rs-test', $message->getReasoning()->id);
+    }
+
+    public static function completions(): array
+    {
+        return ['assistant' => ['assistant'], 'tools' => ['tools']];
+    }
+
     public static function reasoning_completions(): array
     {
         $cases = [];

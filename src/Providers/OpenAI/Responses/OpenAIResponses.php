@@ -25,10 +25,12 @@ use NeuronAI\Providers\ToolMapperInterface;
 use NeuronAI\Tools\ToolCall;
 
 use function in_array;
+use function array_column;
 use function array_map;
 use function array_merge;
 use function array_unshift;
 use function array_values;
+use function implode;
 use function is_array;
 use function is_string;
 use function uniqid;
@@ -40,6 +42,12 @@ class OpenAIResponses implements AIProviderInterface
     use HandleChat;
     use HandleStream;
     use HandleStructured;
+
+    /**
+     * One reasoning item can have several parts: they join in a single
+     * reasoning block, a blank line apart.
+     */
+    protected const REASONING_PART_SEPARATOR = "\n\n";
 
     /**
      * The main URL of the provider API.
@@ -192,8 +200,11 @@ class OpenAIResponses implements AIProviderInterface
                 $blocks[] = $this->createImageContent($block['result'], $block['output_format'] ?? null);
             }
 
-            if ($block['type'] === 'reasoning' && !empty($block['summary'])) {
-                $blocks[] = new ReasoningContent($block['summary'][0]['text'], $block['id']);
+            if ($block['type'] === 'reasoning') {
+                $parts = ($block['content'] ?? []) ?: ($block['summary'] ?? []);
+                if ($parts !== []) {
+                    $blocks[] = new ReasoningContent(implode(self::REASONING_PART_SEPARATOR, array_column($parts, 'text')), $block['id']);
+                }
             }
         }
 
