@@ -17,6 +17,7 @@ use NeuronAI\Workflow\Executor\ExecutionRequest;
 use NeuronAI\Workflow\Exporter\ConsoleExporter;
 use NeuronAI\Workflow\Interrupt\InputTranslatorInterface;
 
+use Throwable;
 use function array_merge;
 use function is_array;
 use function array_map;
@@ -328,12 +329,13 @@ class Workflow implements WorkflowInterface
     /**
      * @return Generator<int, object, mixed, TState>
      * @throws WorkflowException
+     * @throws Throwable
      */
     protected function execute(string $workflowId, ?ExecutionRequest $request): Generator
     {
         $request ??= ExecutionRequest::start($this->getStartEvent(), recoverFailed: true);
 
-        if ($request->starting && !$request->event() instanceof \NeuronAI\Workflow\Events\Event) {
+        if ($request->starting && !$request->event() instanceof Event) {
             $request = ExecutionRequest::start($this->getStartEvent(), $request->runId, $request->recoverFailed, $request->tag);
         }
 

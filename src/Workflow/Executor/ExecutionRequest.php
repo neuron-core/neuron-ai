@@ -28,7 +28,7 @@ final class ExecutionRequest
         public readonly bool $recoverFailed = false,
         public readonly ?string $tag = null,
     ) {
-        $this->input = $event instanceof \NeuronAI\Workflow\Events\Event ? serialize($event) : null;
+        $this->input = $event instanceof Event ? serialize($event) : null;
         $this->response = $payload === null ? null : serialize($payload);
     }
 
@@ -46,6 +46,7 @@ final class ExecutionRequest
      * A fresh start; omitting the event uses the workflow's default input.
      *
      * @param string|null $tag The caller's own label for the run, kept with it unchanged and shown by inspect().
+     * @throws WorkflowException
      */
     public static function start(
         ?Event $event = null,
