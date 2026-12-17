@@ -4,28 +4,39 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\Workflow\Executor;
 
+use Amp\Future;
 use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
+use NeuronAI\Exceptions\WorkflowRefusedException;
 use NeuronAI\Tests\Workflow\Persistence\Stub\CountingPersistence;
 use NeuronAI\Tests\Workflow\Persistence\Stub\RecordingPersistence;
+use NeuronAI\Tests\Workflow\Persistence\Stub\SuspendingPersistence;
+use NeuronAI\Workflow\Events\InterruptEvent;
 use NeuronAI\Workflow\Events\StartEvent;
+use NeuronAI\Workflow\Events\StopEvent;
+use NeuronAI\Workflow\Executor\ActiveInterrupt;
 use NeuronAI\Workflow\Executor\Ignition;
 use NeuronAI\Workflow\Executor\StepResult;
 use NeuronAI\Workflow\Executor\WorkflowControl;
 use NeuronAI\Workflow\Executor\WorkflowRunStore;
+use NeuronAI\Workflow\Interrupt\WaitForEventRequest;
 use NeuronAI\Workflow\Persistence\InMemoryPersistence;
 use NeuronAI\Workflow\Persistence\PhpSerializer;
+use NeuronAI\Workflow\RefusalReason;
 use NeuronAI\Workflow\WorkflowState;
 use NeuronAI\Workflow\WorkflowStatus;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
+use Revolt\EventLoop\Suspension;
 use RuntimeException;
 
+use function Amp\async;
 use function time;
 
 class WorkflowRunStoreTest extends TestCase
 {
-    protected function leasedStore(RecordingPersistence $persistence, int $leaseExpiresAt): WorkflowRunStore
+    protected function leasedStore(InMemoryPersistence $persistence, int $leaseExpiresAt): WorkflowRunStore
     {
         $store = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1', leaseTimeout: 300);
         $store->initialize(
@@ -34,6 +45,38 @@ class WorkflowRunStoreTest extends TestCase
         );
 
         return $store;
+    }
+
+    protected function runningStore(InMemoryPersistence $persistence): WorkflowRunStore
+    {
+        $store = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1');
+        $store->initialize(
+            new WorkflowControl('run-1', WorkflowStatus::Running),
+            new Ignition('run-1', new StartEvent()),
+        );
+
+        return $store;
+    }
+
+    protected function reloadedControl(InMemoryPersistence $persistence): ?WorkflowControl
+    {
+        return (new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1'))->loadControl();
+    }
+
+    protected function waitFor(string $eventName): InterruptEvent
+    {
+        return new InterruptEvent(new WaitForEventRequest($eventName));
+    }
+
+    /**
+     * Lets every Fiber started so far run up to its first suspension, before
+     * any timer fires.
+     */
+    protected function letStartedFibersRun(): void
+    {
+        $main = EventLoop::getSuspension();
+        EventLoop::queue($main->resume(...));
+        $main->suspend();
     }
 
     public function test_initializes_and_loads_one_run_partition(): void
@@ -68,21 +111,22 @@ class WorkflowRunStoreTest extends TestCase
         $this->assertFalse($second->hasControl());
     }
 
-    public function test_replaces_control_and_writes_records_atomically(): void
+    public function test_an_interrupting_step_is_numbered_and_queued_in_the_write_of_its_record(): void
     {
-        $persistence = new InMemoryPersistence();
-        $serializer = new PhpSerializer();
-        $store = new WorkflowRunStore($persistence, $serializer, 'workflow-1');
+        $persistence = new RecordingPersistence();
+        $store = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1');
         $store->initialize(
-            new WorkflowControl('run-1', WorkflowStatus::Running),
+            new WorkflowControl('run-1', WorkflowStatus::Running, nextInterruptId: 4),
             new Ignition('run-1', new StartEvent()),
         );
+        $persistence->writes = [];
 
-        $suspended = new WorkflowControl('run-1', WorkflowStatus::Suspended);
-        $step = new StepResult('step-1');
-        $store->commitStep($step, $suspended);
+        $step = $store->commitStep('step-1', $this->waitFor('order.paid'), new WorkflowState());
 
-        $this->assertSame($suspended, $store->control());
+        $this->assertSame([['run-1/step-1', '__control']], $persistence->writes);
+        $this->assertSame(4, $step->getInterruptId());
+        $this->assertSame('step-1', $store->control()->interrupt?->stepId);
+        $this->assertSame(5, $store->control()->nextInterruptId);
         $this->assertEquals($step, $store->loadStep('step-1'));
     }
 
@@ -105,14 +149,20 @@ class WorkflowRunStoreTest extends TestCase
     {
         $store = new WorkflowRunStore(new InMemoryPersistence(), new PhpSerializer(), 'workflow-1');
         $store->initialize(
-            new WorkflowControl('run-1', WorkflowStatus::Running),
+            new WorkflowControl(
+                'run-1',
+                WorkflowStatus::Running,
+                nextInterruptId: 3,
+                interrupt: new ActiveInterrupt((new WaitForEventRequest('order.paid'))->withId(1), 'step-1'),
+                pendingSteps: ['missing-step'],
+            ),
             new Ignition('run-1', new StartEvent()),
         );
 
         $this->expectException(PersistenceException::class);
         $this->expectExceptionMessage("Missing deferred step record 'run-1/missing-step' for workflow ID 'workflow-1'.");
 
-        $store->loadDeferredStep('missing-step');
+        $store->commitStep('step-1', new StopEvent(), new WorkflowState(), settlesInterrupt: true);
     }
 
     public function test_load_step_rejects_a_present_record_with_the_wrong_type(): void
@@ -184,7 +234,7 @@ class WorkflowRunStoreTest extends TestCase
         $this->expectException(WorkflowException::class);
         $this->expectExceptionMessage('Stale execution attempt 1');
 
-        $stale->commitStep(new StepResult('step-1'));
+        $stale->commitStep('step-1', new StopEvent(), new WorkflowState());
     }
 
     public function test_memoizer_writes_require_the_current_control_value(): void
@@ -336,8 +386,8 @@ class WorkflowRunStoreTest extends TestCase
         $this->assertSame('result', $store->memo('step-1', 'provider', fn (): string => 'must-not-run'));
         $this->assertNull($store->memo('step-1', 'nullable', $nullable));
         $this->assertNull($store->memo('step-1', 'nullable', $nullable));
-        $store->commitStep(new StepResult('step-1'));
-        $this->assertEquals(new StepResult('step-1'), $store->loadStep('step-1'));
+        $step = $store->commitStep('step-1', new StopEvent(), new WorkflowState());
+        $this->assertEquals($step, $store->loadStep('step-1'));
 
         $this->assertSame(1, $calls);
         $this->assertSame(0, $persistence->reads);
@@ -352,14 +402,14 @@ class WorkflowRunStoreTest extends TestCase
             new WorkflowControl('run-1', WorkflowStatus::Running),
             new Ignition('run-1', new StartEvent()),
         );
-        $owner->commitStep(new StepResult('step-1'));
+        $step = $owner->commitStep('step-1', new StopEvent(), new WorkflowState());
 
         $continuation = new WorkflowRunStore($persistence, $serializer, 'workflow-1');
         $continuation->loadControl();
         $persistence->reads = 0;
 
-        $this->assertEquals(new StepResult('step-1'), $continuation->loadStep('step-1'));
-        $this->assertEquals(new StepResult('step-1'), $continuation->loadStep('step-1'));
+        $this->assertEquals($step, $continuation->loadStep('step-1'));
+        $this->assertEquals($step, $continuation->loadStep('step-1'));
         $this->assertSame(1, $persistence->reads);
 
         $this->assertNull($continuation->recallMemo('step-2', 'provider'));
@@ -386,11 +436,11 @@ class WorkflowRunStoreTest extends TestCase
         // while the fence holds; reloading control re-anchors the view.
         $writer = new WorkflowRunStore($persistence, $serializer, 'workflow-1');
         $writer->loadControl();
-        $writer->commitStep(new StepResult('step-1'));
+        $step = $writer->commitStep('step-1', new StopEvent(), new WorkflowState());
 
         $this->assertNull($igniter->loadStep('step-1'));
         $igniter->loadControl();
-        $this->assertEquals(new StepResult('step-1'), $igniter->loadStep('step-1'));
+        $this->assertEquals($step, $igniter->loadStep('step-1'));
     }
 
     public function test_cached_records_are_deserialized_on_access_as_detached_snapshots(): void
@@ -421,7 +471,7 @@ class WorkflowRunStoreTest extends TestCase
         $owner->replaceControl(new WorkflowControl('run-1', WorkflowStatus::Suspended));
 
         try {
-            $stale->commitStep(new StepResult('step-1'));
+            $stale->commitStep('step-1', new StopEvent(), new WorkflowState());
             $this->fail('The stale write should be refused.');
         } catch (WorkflowException) {
         }
@@ -451,7 +501,7 @@ class WorkflowRunStoreTest extends TestCase
         $this->expectException(WorkflowException::class);
         $this->expectExceptionMessage("Workflow ID 'workflow-1' has no loaded control record.");
 
-        $store->commitStep(new StepResult('step-1'));
+        $store->commitStep('step-1', new StopEvent(), new WorkflowState());
     }
 
     public function test_an_unloaded_store_cannot_delete_the_partition(): void
@@ -481,7 +531,7 @@ class WorkflowRunStoreTest extends TestCase
             new WorkflowControl('run-1', WorkflowStatus::Running),
             new Ignition('run-1', new StartEvent()),
         );
-        $store->commitStep(new StepResult('step-1'));
+        $store->commitStep('step-1', new StopEvent(), new WorkflowState());
 
         $this->assertTrue($store->deleteIfOwned());
 
@@ -606,6 +656,125 @@ class WorkflowRunStoreTest extends TestCase
         $store->memo('step-1', 'provider', fn (): string => 'result');
 
         $this->assertSame([['run-1/step-1::provider']], $persistence->writes);
+    }
+
+    /**
+     * Each write suspends inside the backend, so the second Fiber reaches its
+     * commit while the first one's write is still in flight.
+     */
+    public function test_concurrent_interruptions_are_numbered_from_the_control_each_write_finds(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = $this->runningStore($persistence);
+
+        Future\await([
+            async(fn (): StepResult => $store->commitStep('step-a', $this->waitFor('a'), new WorkflowState())),
+            async(fn (): StepResult => $store->commitStep('step-b', $this->waitFor('b'), new WorkflowState())),
+        ]);
+
+        $control = $this->reloadedControl($persistence);
+        $this->assertSame('step-a', $control?->interrupt?->stepId);
+        $this->assertSame(1, $control->interrupt->request->getId());
+        $this->assertSame(['step-b'], $control->pendingSteps);
+        $this->assertSame(3, $control->nextInterruptId);
+    }
+
+    public function test_a_memo_written_beside_a_siblings_commit_keeps_its_interruption(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = $this->runningStore($persistence);
+
+        Future\await([
+            async(fn (): StepResult => $store->commitStep('step-a', $this->waitFor('a'), new WorkflowState())),
+            async(fn (): mixed => $store->memo('step-b', 'provider', fn (): string => 'result')),
+        ]);
+
+        $this->assertSame('step-a', $this->reloadedControl($persistence)?->interrupt?->stepId);
+        $this->assertSame('result', $store->recallMemo('step-b', 'provider'));
+    }
+
+    public function test_a_heartbeat_due_beside_a_siblings_commit_renews_the_lease_after_it(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = $this->leasedStore($persistence, time() + 150);
+        $renewedUntil = time() + 300;
+
+        Future\await([
+            async(fn (): StepResult => $store->commitStep('step-a', $this->waitFor('a'), new WorkflowState())),
+            async(function () use ($store): void {
+                $store->heartbeat();
+            }),
+        ]);
+
+        $control = $this->reloadedControl($persistence);
+        $this->assertSame('step-a', $control?->interrupt?->stepId);
+        $this->assertGreaterThanOrEqual($renewedUntil, $control->leaseExpiresAt);
+    }
+
+    public function test_marking_the_run_failed_beside_a_siblings_commit_keeps_its_interruption(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = $this->runningStore($persistence);
+
+        Future\await([
+            async(fn (): StepResult => $store->commitStep('step-a', $this->waitFor('a'), new WorkflowState())),
+            async(function () use ($store): void {
+                $store->markFailed();
+            }),
+        ]);
+
+        $control = $this->reloadedControl($persistence);
+        $this->assertSame(WorkflowStatus::Failed, $control?->status);
+        $this->assertSame('step-a', $control->interrupt?->stepId);
+    }
+
+    public function test_a_refused_write_hands_the_turn_to_the_next_writer(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $owner = $this->runningStore($persistence);
+        $stale = new WorkflowRunStore($persistence, new PhpSerializer(), 'workflow-1');
+        $stale->loadControl();
+        $owner->replaceControl(new WorkflowControl('run-1', WorkflowStatus::Suspended));
+
+        $first = async(fn (): StepResult => $stale->commitStep('step-a', new StopEvent(), new WorkflowState()));
+        $second = async(fn (): StepResult => $stale->commitStep('step-b', new StopEvent(), new WorkflowState()));
+
+        // The second write reaches the backend, and its own refusal, only once the first lets go.
+        foreach ([$first, $second] as $write) {
+            try {
+                $write->await();
+                $this->fail('A stale write must be refused.');
+            } catch (WorkflowRefusedException $e) {
+                $this->assertSame(RefusalReason::StaleAttempt, $e->reason);
+            }
+        }
+    }
+
+    public function test_a_waiter_that_unwinds_leaves_the_line(): void
+    {
+        $persistence = new SuspendingPersistence();
+        $store = $this->runningStore($persistence);
+
+        $holder = async(fn (): StepResult => $store->commitStep('step-a', new StopEvent(), new WorkflowState()));
+        /** @var Suspension<null>|null $unwinding */
+        $unwinding = null;
+        $unwound = async(function () use ($store, &$unwinding): StepResult {
+            // A Fiber has one suspension, so this is the one its wait for the turn uses.
+            $unwinding = EventLoop::getSuspension();
+            return $store->commitStep('step-b', new StopEvent(), new WorkflowState());
+        });
+        $next = async(fn (): StepResult => $store->commitStep('step-c', new StopEvent(), new WorkflowState()));
+
+        // The holder is inside the backend; the other two wait in line.
+        $this->letStartedFibersRun();
+        $unwinding->throw(new RuntimeException('Unwound while waiting.'));
+
+        $holder->await();
+        $next->await();
+        $this->assertNotNull($store->loadStep('step-c'));
+        $this->assertNull($store->loadStep('step-b'));
+        $this->expectExceptionMessage('Unwound while waiting.');
+        $unwound->await();
     }
 
     public function test_load_outcome_rejects_a_present_record_with_the_wrong_type(): void

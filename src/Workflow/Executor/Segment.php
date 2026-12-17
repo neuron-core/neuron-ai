@@ -6,7 +6,6 @@ namespace NeuronAI\Workflow\Executor;
 
 use Closure;
 use Generator;
-use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Exceptions\WorkflowRefusedException;
 use NeuronAI\Observability\ObservabilityEvent;
@@ -46,7 +45,6 @@ use Throwable;
 use function getmypid;
 use function hash;
 use function iterator_to_array;
-use function time;
 
 /**
  * One admitted execution of a run. From admission until it settles, it owns
@@ -291,7 +289,7 @@ final class Segment
         }
 
         try {
-            $this->store->replaceControl($this->store->control()->failed());
+            $this->store->markFailed();
         } catch (Throwable) {
             // A newer owner won the control record. Preserve the original failure.
         }
@@ -416,38 +414,18 @@ final class Segment
             throw $error;
         }
 
-        $control = $this->store->control();
-        if ($resuming) {
-            $control = $this->settleInterrupt($control);
-        }
         if ($terminal instanceof InterruptEvent) {
-            $request = $terminal->request->withId($control->nextInterruptId);
-            $terminal = InterruptEvent::fromRequest($request, $terminal->wait);
-            $control = $control->addInterrupt(new ActiveInterrupt($request, stepId: $stepId));
             $this->pauseRequested = true;
-            $marker = new StepResult(stepId: $stepId, event: $terminal, state: $state);
-            $this->store->commitStep($marker, $control);
-            return $marker;
         }
-
-        $result = new StepResult(stepId: $stepId, event: $terminal, state: $state);
 
         // The step that ends the run is settled at once, and settling is the
         // durable write that follows it: a record of its own would be written
         // only to be deleted or superseded by the outcome.
         if ($terminal instanceof StopEvent && $branchId === null) {
-            return $result;
+            return new StepResult(stepId: $stepId, event: $terminal, state: $state);
         }
 
-        if ($this->store->leaseTimeout !== null) {
-            // The commit carries the lease renewal for the node that runs
-            // next, in full and at no write of its own.
-            $control = $control->heartbeat(time() + $this->store->leaseTimeout);
-        }
-
-        $this->store->commitStep($result, $control);
-
-        return $result;
+        return $this->store->commitStep($stepId, $terminal, $state, settlesInterrupt: $resuming);
     }
 
     /**
@@ -511,19 +489,6 @@ final class Segment
         } finally {
             $this->report(new MiddlewareEnd($middleware, $phase, $outcome), $node, $branchId);
         }
-    }
-
-    /**
-     * @throws PersistenceException
-     * @throws WorkflowException
-     */
-    protected function settleInterrupt(WorkflowControl $control): WorkflowControl
-    {
-        $nextStepId = $control->pendingSteps[0] ?? null;
-        $next = $nextStepId === null ? null : $this->store->loadDeferredStep($nextStepId)->getEvent();
-        return $control->removeInterrupt($next instanceof InterruptEvent
-            ? new ActiveInterrupt($next->request, stepId: $nextStepId)
-            : null);
     }
 
     protected function stepId(NodeInterface $node, ?string $branchId, ?string $branchPath, int $index): string

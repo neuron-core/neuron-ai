@@ -8,13 +8,20 @@ use Closure;
 use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Exceptions\WorkflowRefusedException;
+use NeuronAI\Workflow\Events\Event;
+use NeuronAI\Workflow\Events\InterruptEvent;
 use NeuronAI\Workflow\Persistence\PersistenceInterface;
 use NeuronAI\Workflow\Persistence\Serializer;
 use NeuronAI\Workflow\RefusalReason;
 use NeuronAI\Workflow\WorkflowState;
+use Revolt\EventLoop;
+use Revolt\EventLoop\Suspension;
 use Throwable;
 
 use function array_key_exists;
+use function array_search;
+use function array_shift;
+use function array_splice;
 use function time;
 
 /**
@@ -22,6 +29,8 @@ use function time;
  *
  * The engine and the segment own lifecycle decisions; this store owns reserved
  * records, serialization, and the raw control snapshot used to fence every mutation.
+ * Concurrent branches share the store, so a write that derives control derives it
+ * here, from the control current when the write runs.
  */
 final class WorkflowRunStore
 {
@@ -59,11 +68,20 @@ final class WorkflowRunStore
      */
     protected bool $freshRun = false;
 
+    /**
+     * True while a write derives and commits control. A concurrent Fiber
+     * waits in line instead of deriving from the control that write replaces.
+     */
+    protected bool $writing = false;
+
+    /** @var list<Suspension<null>> */
+    protected array $waitingWriters = [];
+
     public function __construct(
         protected PersistenceInterface $persistence,
         protected Serializer $serializer,
         public readonly string $workflowId,
-        public readonly ?int $leaseTimeout = null,
+        protected readonly ?int $leaseTimeout = null,
     ) {
     }
 
@@ -147,12 +165,49 @@ final class WorkflowRunStore
     }
 
     /**
+     * Commits a node's step with the control it implies: an interruption is
+     * numbered and queued, any other step renews the lease for the node that
+     * runs next. A step answering an interruption first promotes the next one.
+     *
+     * @throws PersistenceException
      * @throws WorkflowRefusedException
      * @throws WorkflowException
      */
-    public function commitStep(StepResult $step, ?WorkflowControl $control = null): void
+    public function commitStep(string $stepId, Event $event, WorkflowState $state, bool $settlesInterrupt = false): StepResult
     {
-        $this->commit([$this->recordKey($step->getStepId()) => $step], $control);
+        $this->acquireWrite();
+        try {
+            $control = $settlesInterrupt ? $this->settleInterrupt($this->control()) : $this->control();
+            if ($event instanceof InterruptEvent) {
+                $request = $event->request->withId($control->nextInterruptId);
+                $event = InterruptEvent::fromRequest($request, $event->wait);
+                $control = $control->addInterrupt(new ActiveInterrupt($request, stepId: $stepId));
+            } elseif ($this->leaseTimeout !== null) {
+                // The commit carries the lease renewal for the node that runs
+                // next, in full and at no write of its own.
+                $control = $control->heartbeat(time() + $this->leaseTimeout);
+            }
+
+            $step = new StepResult($stepId, $event, $state);
+            $this->commit([$this->recordKey($stepId) => $step], $control);
+
+            return $step;
+        } finally {
+            $this->releaseWrite();
+        }
+    }
+
+    /**
+     * @throws WorkflowException
+     */
+    public function markFailed(): void
+    {
+        $this->acquireWrite();
+        try {
+            $this->replaceControl($this->control()->failed());
+        } finally {
+            $this->releaseWrite();
+        }
     }
 
     /** The suspended run's state, committed together with its suspension.
@@ -204,19 +259,6 @@ final class WorkflowRunStore
     }
 
     /**
-     * The step of an interruption control still queues: its record must
-     * exist, so a missing one is lost data, not a step yet to run.
-     *
-     * @throws PersistenceException
-     */
-    public function loadDeferredStep(string $stepId): StepResult
-    {
-        return $this->loadStep($stepId) ?? throw new PersistenceException(
-            "Missing deferred step record '{$this->recordKey($stepId)}' for workflow ID '{$this->workflowId}'."
-        );
-    }
-
-    /**
      * @throws PersistenceException
      */
     public function loadCheckpoint(): ?WorkflowState
@@ -250,22 +292,37 @@ final class WorkflowRunStore
         }
 
         $value = $operation();
-        $this->commit([$key => $value], $this->renewedLease());
+        $this->acquireWrite();
+        try {
+            $this->commit([$key => $value], $this->renewedLease());
+        } finally {
+            $this->releaseWrite();
+        }
 
         return $value;
     }
 
     /**
      * Renews the lease once half of it has passed and writes nothing before,
-     * so a long node can call it on every iteration of a loop.
+     * so a long node can call it on every iteration of a loop. Until then it
+     * never waits for another Fiber's write: no write makes a renewal due.
      *
      * @throws WorkflowException
      */
     public function heartbeat(): void
     {
-        $control = $this->renewedLease();
-        if ($control !== $this->control) {
-            $this->replaceControl($control);
+        if ($this->renewedLease() === $this->control) {
+            return;
+        }
+
+        $this->acquireWrite();
+        try {
+            $control = $this->renewedLease();
+            if ($control !== $this->control) {
+                $this->replaceControl($control);
+            }
+        } finally {
+            $this->releaseWrite();
         }
     }
 
@@ -357,6 +414,72 @@ final class WorkflowRunStore
         $this->controlSnapshot = $controlSnapshot;
         foreach ($committed as $key => $value) {
             $this->records[$key] = $value;
+        }
+    }
+
+    /**
+     * @throws PersistenceException
+     * @throws WorkflowException
+     */
+    protected function settleInterrupt(WorkflowControl $control): WorkflowControl
+    {
+        $nextStepId = $control->pendingSteps[0] ?? null;
+        $next = $nextStepId === null ? null : $this->loadDeferredStep($nextStepId)->getEvent();
+        return $control->removeInterrupt($next instanceof InterruptEvent
+            ? new ActiveInterrupt($next->request, stepId: $nextStepId)
+            : null);
+    }
+
+    /**
+     * The step of an interruption control still queues: its record must
+     * exist, so a missing one is lost data, not a step yet to run.
+     *
+     * @throws PersistenceException
+     */
+    protected function loadDeferredStep(string $stepId): StepResult
+    {
+        return $this->loadStep($stepId) ?? throw new PersistenceException(
+            "Missing deferred step record '{$this->recordKey($stepId)}' for workflow ID '{$this->workflowId}'."
+        );
+    }
+
+    /**
+     * Takes the turn to derive and commit control. A write waits only while
+     * another one is suspended in the backend, so only then does it suspend
+     * on the Revolt event loop. Every caller takes the turn before the try
+     * whose finally releases it: a waiter that unwinds holds no turn to release.
+     */
+    protected function acquireWrite(): void
+    {
+        while ($this->writing) {
+            $this->awaitRelease();
+        }
+
+        $this->writing = true;
+    }
+
+    protected function releaseWrite(): void
+    {
+        $this->writing = false;
+        array_shift($this->waitingWriters)?->resume();
+    }
+
+    /**
+     * A waiter whose Fiber unwinds instead of resuming leaves the line, so
+     * no release resumes a Fiber that no longer waits.
+     */
+    protected function awaitRelease(): void
+    {
+        /** @var Suspension<null> $suspension */
+        $suspension = EventLoop::getSuspension();
+        $this->waitingWriters[] = $suspension;
+        try {
+            $suspension->suspend();
+        } finally {
+            $position = array_search($suspension, $this->waitingWriters, true);
+            if ($position !== false) {
+                array_splice($this->waitingWriters, $position, 1);
+            }
         }
     }
 
