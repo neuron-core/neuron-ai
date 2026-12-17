@@ -4,6 +4,7 @@ declare(strict_types=1);
 
 namespace NeuronAI\Workflow;
 
+use NeuronAI\Exceptions\StaleWorkflowRunException;
 use NeuronAI\Workflow\Interrupt\InterruptRequest;
 use NeuronAI\Workflow\Middleware\WorkflowMiddleware;
 use Closure;
@@ -417,6 +418,10 @@ class Workflow implements WorkflowInterface
         $this->getEngine()->acknowledge($this->requireWorkflowId(), $expectedRunId);
     }
 
+    /**
+     * @throws StaleWorkflowRunException
+     * @throws WorkflowException
+     */
     public function abandon(?string $expectedRunId = null, ?int $expectedExecutionAttempt = null): bool
     {
         return $this->getEngine()->abandon($this->requireWorkflowId(), $expectedRunId, $expectedExecutionAttempt);
