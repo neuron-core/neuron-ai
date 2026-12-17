@@ -4,10 +4,15 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\Workflow\Executor;
 
+use DateTimeImmutable;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Tests\Workflow\Executor\Stub\MemoizingWaitNode;
+use NeuronAI\Workflow\Executor\ActiveInterrupt;
+use NeuronAI\Workflow\Executor\WorkflowControl;
 use NeuronAI\Workflow\Interrupt\InterruptRequest;
+use NeuronAI\Workflow\Interrupt\WaitForEventRequest;
 use NeuronAI\Workflow\Persistence\InMemoryPersistence;
+use NeuronAI\Workflow\Persistence\PhpSerializer;
 use NeuronAI\Workflow\Workflow;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
@@ -84,6 +89,28 @@ class AcceptedResumeInputTest extends TestCase
         self::assertSame($state->get('payload'), $state->get('memo'));
     }
 
+    /** @param array<string, mixed>|null $recovery */
+    #[DataProvider('recoveriesAfterTheDeadline')]
+    public function test_an_answer_accepted_before_the_deadline_settles_the_wait_after_it(?array $recovery): void
+    {
+        $this->failAfterAcceptingInput();
+        $this->passTheDeadline();
+
+        $state = $this->workflow()->run(\NeuronAI\Workflow\Executor\ExecutionRequest::resume($recovery));
+
+        self::assertSame(['answer' => 'original'], $state->get('payload'));
+        self::assertSame($state->get('payload'), $state->get('memo'));
+    }
+
+    /** @return array<string, array{array<string, mixed>|null}> */
+    public static function recoveriesAfterTheDeadline(): array
+    {
+        return [
+            'redelivered answer' => [['answer' => 'original']],
+            'input-less recovery' => [null],
+        ];
+    }
+
     public function test_conflicting_input_preserves_the_accepted_answer(): void
     {
         $this->failAfterAcceptingInput();
@@ -102,4 +129,28 @@ class AcceptedResumeInputTest extends TestCase
         self::assertSame($state->get('payload'), $state->get('memo'));
     }
 
+    /**
+     * Stores the wait again with a deadline in the past, as if the deadline
+     * had passed after the wait took its answer.
+     */
+    protected function passTheDeadline(): void
+    {
+        $serializer = new PhpSerializer();
+        $stored = (string) $this->persistence->get('accepted-input', '__control');
+        $control = $serializer->unserialize($stored);
+        $active = $control->interrupt;
+        $expired = (new WaitForEventRequest('answer', new DateTimeImmutable('@1')))->withId($active->request->getId());
+
+        $this->persistence->writeIfUnchanged('accepted-input', '__control', $stored, [
+            '__control' => $serializer->serialize(new WorkflowControl(
+                $control->runId,
+                $control->status,
+                $control->executionAttempt,
+                $control->leaseExpiresAt,
+                $control->nextInterruptId,
+                new ActiveInterrupt($expired, $active->stepId, $active->input),
+                $control->pendingSteps,
+            )),
+        ]);
+    }
 }

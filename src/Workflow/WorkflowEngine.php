@@ -10,6 +10,7 @@ use NeuronAI\Exceptions\StaleWorkflowRunException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Exceptions\WorkflowRefusedException;
 use NeuronAI\UniqueIdGenerator;
+use NeuronAI\Workflow\Events\Event;
 use NeuronAI\Workflow\Executor\ActiveInterrupt;
 use NeuronAI\Workflow\Executor\ExecutionRequest;
 use NeuronAI\Workflow\Executor\Ignition;
@@ -26,6 +27,7 @@ use NeuronAI\Workflow\Persistence\Serializer;
 use function count;
 use function in_array;
 use function preg_match;
+use function serialize;
 use function time;
 
 /**
@@ -221,7 +223,7 @@ class WorkflowEngine
         $ignited = $store->initialize($control, $ignition);
         $current = $ignited ? null : $store->loadControl();
 
-        if ($request->recoverFailed && $current instanceof WorkflowControl && $this->recovers($request, $current)) {
+        if ($request->recoverFailed && $current instanceof WorkflowControl && $this->recovers($store, $request, $current)) {
             // Fence the observed generation so recovery cannot target a generation
             // or attempt that another worker replaced while we were reading.
             return $this->continueRun(
@@ -237,7 +239,7 @@ class WorkflowEngine
         // delete is fenced by the bytes just read, so a concurrent claimant wins.
         if (
             !$reserved && !$ignited
-            && (!$current instanceof WorkflowControl || ($this->isDeadGeneration($current) && $store->deleteIfOwned()))
+            && (!$current instanceof WorkflowControl || ($this->supersedes($request, $current) && $store->deleteIfOwned()))
         ) {
             $ignited = $store->initialize($control, $ignition);
         }
@@ -264,17 +266,43 @@ class WorkflowEngine
     }
 
     /**
-     * A plain start recovers a failed run. A reserved start recovers only its own
-     * run, failed or left running by a process whose lease expired: the run a
-     * redelivered queue message left behind. Any other run is superseded or refused.
+     * A plain start recovers a failed run that its own start event began, so a
+     * start for other input never finishes that run in its place. A reserved
+     * start recovers only its own run, failed or left running by a process
+     * whose lease expired: the run a redelivered queue message left behind.
+     * Any other run is superseded or refused.
+     *
+     * @throws WorkflowException
      */
-    protected function recovers(ExecutionRequest $request, WorkflowControl $current): bool
+    protected function recovers(WorkflowRunStore $store, ExecutionRequest $request, WorkflowControl $current): bool
     {
         if ($request->runId === null) {
-            return $current->status === WorkflowStatus::Failed;
+            return $current->status === WorkflowStatus::Failed && $this->beganWith($store, $request->event());
         }
 
         return $current->runId === $request->runId && $this->isDeadGeneration($current);
+    }
+
+    /**
+     * Two start events are the same when they serialize to the same bytes.
+     *
+     * @throws WorkflowException
+     */
+    protected function beganWith(WorkflowRunStore $store, ?Event $event): bool
+    {
+        $ignition = $this->loadIgnition($store);
+
+        return $ignition instanceof Ignition && serialize($ignition->startEvent) === serialize($event);
+    }
+
+    /**
+     * A start replaces a dead generation, but a recovering start never drops
+     * a failed run it did not recover.
+     */
+    protected function supersedes(ExecutionRequest $request, WorkflowControl $current): bool
+    {
+        return $this->isDeadGeneration($current)
+            && (!$request->recoverFailed || $current->status !== WorkflowStatus::Failed);
     }
 
     protected function isDeadGeneration(WorkflowControl $control): bool
@@ -362,13 +390,7 @@ class WorkflowEngine
             $input = $this->dueInput($control);
         }
         if ($input instanceof ResumeInput) {
-            try {
-                $active->request->validate($input);
-            } catch (WorkflowException $rejected) {
-                // Requests, custom ones included, reject an answer in their own words.
-                throw new WorkflowRefusedException($rejected->getMessage(), RefusalReason::NotAwaited, $rejected);
-            }
-            $control = $control->withInput($input);
+            $control = $this->acceptInput($control, $input);
         }
 
         if ($control->interrupt instanceof ActiveInterrupt && !$control->interrupt->input instanceof ResumeInput) {
@@ -385,6 +407,28 @@ class WorkflowEngine
         $store->replaceControl($control->claim($this->leaseExpiry($leaseTimeout)));
 
         return $this->openSegment($store, $ignition, $state, $retainCompletion);
+    }
+
+    /**
+     * A wait judges only its first answer. One it already took is compared
+     * with that answer alone, so an answer accepted in time and delivered
+     * again after the deadline still settles the wait.
+     *
+     * @throws WorkflowRefusedException
+     */
+    protected function acceptInput(WorkflowControl $control, ResumeInput $input): WorkflowControl
+    {
+        $active = $control->interrupt;
+        if (!$active->input instanceof ResumeInput) {
+            try {
+                $active->request->validate($input);
+            } catch (WorkflowException $rejected) {
+                // Requests, custom ones included, reject an answer in their own words.
+                throw new WorkflowRefusedException($rejected->getMessage(), RefusalReason::NotAwaited, $rejected);
+            }
+        }
+
+        return $control->withInput($input);
     }
 
     protected function dueInput(WorkflowControl $control): ?ResumeInput

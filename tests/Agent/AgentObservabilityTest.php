@@ -36,7 +36,7 @@ use function array_filter;
 use function array_map;
 use function array_values;
 use function class_exists;
-use function extension_loaded;
+use function function_exists;
 use function json_encode;
 use function serialize;
 use function str_starts_with;
@@ -289,8 +289,8 @@ class AgentObservabilityTest extends TestCase
 
     public function test_parallel_tool_calls_are_flagged_as_forked(): void
     {
-        if (!extension_loaded('pcntl') || !extension_loaded('posix') || !class_exists(Fork::class)) {
-            $this->markTestSkipped('Concurrent tool execution requires pcntl, posix and spatie/fork.');
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill') || !class_exists(Fork::class)) {
+            $this->markTestSkipped('Concurrent tool execution requires pcntl_fork, posix_kill and spatie/fork.');
         }
 
         $agent = Agent::make(workflowId: 'thread_1')

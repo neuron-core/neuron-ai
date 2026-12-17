@@ -685,7 +685,9 @@ OOM-killed container) leaves the thread `running`; once the lease deadline
 passes, the next `chat()` supersedes the dead run instead of refusing. Raise it
 above your slowest provider or tool call with `setLeaseTimeout()` or by
 overriding `leaseTimeout()`; `null` disables it, in which case a killed
-process strands the thread until `run(ExecutionRequest::resume())` takes it over. A suspended run holds
+process strands the thread until `run(ExecutionRequest::resume())` takes it over or
+`abandon()` frees it. Do either only once that process is gone: while it still works,
+its turn runs twice or is thrown away. A suspended run holds
 no lease. Default tool approval has no deadline; custom wait deadlines still
 need an inputless continuation to be evaluated.
 

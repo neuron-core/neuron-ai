@@ -130,12 +130,12 @@ Import `NeuronAI\Workflow\Executor\ExecutionRequest`. Execution is explicit:
 | Call | Meaning |
 |---|---|
 | `run(ExecutionRequest::start($event, runId: $id))` | Fresh input with an optional caller-reserved generation. |
-| `run()` | Start or recover a failed run and return state. |
-| `run(ExecutionRequest::resume())` | Recover, process a due deadline, or retrieve a retained outcome. |
+| `run()` | Start, or recover a failed run that the same start event began, and return state. |
+| `run(ExecutionRequest::resume())` | Recover, process a due deadline, or retrieve a retained outcome. On a run marked running with no lease, only once its process is gone. |
 | `run(ExecutionRequest::resume($answer, expectedRunId: $id, expectedExecutionAttempt: $attempt))` | Deliver a fenced answer. |
 | `run(ExecutionRequest::signal($name, $payload))` | Require the current interruption's event name to match. |
 | `events($request)` | Always a lazy generator, including when a channel is configured. |
-| `abandon($runId, $attempt)` | Fenced cleanup, subject to lease/completion protections. |
+| `abandon($runId, $attempt)` | Fenced cleanup, subject to lease/completion protections. On a run marked running with no lease, only once its process is gone. |
 
 `run()` always consumes execution; iteration over `events()` also delivers to any
 configured channel. Requests are independent values and are never staged on the
@@ -272,10 +272,15 @@ Each completed node becomes a durable **step** persisted via `PersistenceInterfa
 
 After a caught failure, reconstruct the workflow with the same persistence and
 workflow ID and call `run()` or `events()`. A persisted failed execution is recovered
-automatically, reusing completed steps and memoized operations.
+automatically, reusing completed steps and memoized operations, when the start event is
+the one that began it (the same serialized bytes). With another start event the call throws
+`RunInFlightException` and the failed run stays until `run(ExecutionRequest::resume())`
+finishes it or `abandon()` drops it.
 
 Use `run(ExecutionRequest::resume())` for explicit inputless continuation, including due timers,
 recovery of a process that died without recording failure, and retained outcomes.
+Without a lease the engine cannot tell a dead process from a live one: take a `running`
+run over only once its process is gone, or its work runs twice.
 Use `run(ExecutionRequest::resume($payload, expectedRunId: $runId, expectedExecutionAttempt: $attempt))` for fenced delivery.
 All staging methods are inert. A retried reserved start or fenced resume is refused while its run is still persisted, never executed twice; a reserved start with `recoverFailed: true` recovers its own failed or abandoned run instead. A clean completion deletes the run by default, so a reserved start redelivered after it runs again unless the workflow uses `retainCompletionUntilAcknowledged()`.
 Configure context-aware resource factories on the definition before invoking the terminal.
@@ -292,7 +297,7 @@ try {
     $state = $workflow->run($request);
 } catch (WorkflowRefusedException $refused) {
     match ($refused->reason) {
-        RefusalReason::RunInFlight => ...,  // a start met a run that is not dead
+        RefusalReason::RunInFlight => ...,  // a start met a run that is not dead, or a failed run another start event began
         RefusalReason::NoRun => ...,        // nothing to continue
         RefusalReason::StaleRun => ...,     // the expected run is not the current one
         RefusalReason::StaleAttempt => ..., // the expected, or owned, attempt is no longer current
@@ -343,7 +348,12 @@ change grants or edit connection settings without their approval.
 
 Inside a transaction your application opened on the same connection, the SQL
 backends join it: each operation runs in a savepoint and commits or rolls back
-with your transaction, so tests wrapped in a transaction work unchanged.
+with your transaction, so tests wrapped in a transaction work unchanged. Outside
+tests, a rollback erases the run too, with the start marks of tools that already
+ran, so a request sent again runs them again; until the commit other processes
+cannot see the run, and workers wait on its row locks. Recommend to the developer,
+as their decision, a connection of its own for the run store (with SQLite, a
+database file of its own) and dispatching work after the commit.
 
 Redis stores each workflow partition in one hash and uses Lua scripts for atomic
 conditional writes and deletion. Pass a connected `\Redis` client outside a
@@ -383,8 +393,9 @@ $workflow->setLeaseTimeout(300);
 Every step commit renews a deadline inside the control record at no extra
 write. A run whose deadline has passed is treated as dead: the next `run()`
 supersedes it and `run(ExecutionRequest::resume())` may take it over. Without a lease only `run(ExecutionRequest::resume())`
-can take over a `running` record. Pick a value above the longest single node
-(a slow provider or tool call). A node that runs longer, such as a loop over
+can take over a `running` record, or `abandon()` discard it, and only once its process is
+gone: done while it still works, either one makes its work run twice or get thrown away.
+Pick a value above the longest single node (a slow provider or tool call). A node that runs longer, such as a loop over
 many items, renews the lease as it goes by calling `$this->heartbeat()`, and
 every `memoize()` commit renews it too. Both write only once half of the lease
 has passed, so the lease then has to cover twice the longest stretch between
@@ -617,24 +628,23 @@ class OrderWorkflow extends Workflow
     }
 }
 
-// Later, a blank process holding only the order ID can inspect the current
-// requests without delivering an answer:
+// Later, a blank process holding only the order ID can read the current
+// request without running anything:
 $workflow = OrderWorkflow::make(orderId: $orderId)
     ->setPersistence($persistence);
-$pending = $workflow->run(ExecutionRequest::resume());
-$request = $pending->getInterruptRequest();
+$request = $workflow->inspect()?->interrupt;
 
 // Or deliver a known application signal directly.
 $state = $workflow
     ->run(ExecutionRequest::signal('approval', ['delete_files' => 'approve']));
 ```
 
-Rules: **one live run per workflow ID** — a plain `run()` starts or recovers a
-failed run and throws `RunInFlightException` when a live one holds the ID: a
-suspended run, a retained completion, or a running attempt whose lease has not
-expired. The exception carries `runId`, `status`, `executionAttempt`,
+Rules: **one live run per workflow ID** — a plain `run()` starts, or recovers a
+failed run that the same start event began, and throws `RunInFlightException` when a
+live one holds the ID: a suspended run, a retained completion, or a running attempt
+whose lease has not expired. A failed run that another start event began refuses it too. The exception carries `runId`, `status`, `executionAttempt`,
 `leaseExpiresAt`, and the current `interrupt`, and its message names the verb
-that settles the state. A failed generation is recovered automatically.
+that settles the state. A failed generation is recovered automatically by a start with the same start event.
 A running generation whose lease expired is swept on a new start. Settle a pending run with
 `run(ExecutionRequest::signal(...))` or `run(ExecutionRequest::resume($payload))`, or discard it with `abandon()`.
 Completed records are swept by default,
@@ -676,8 +686,12 @@ $finance = $this->interrupt(new ApprovalRequest('Finance approval'));
 
 The node must reach its waits in the same order every time it runs, as
 `memoize()` already requires: one that reaches a new wait before the one being
-answered fails with a `WorkflowException`. Code between waits runs again
-whenever the node does, so keep side effects inside `memoize()`.
+answered, or that finishes or records a new `memoize()` value before reaching
+it, fails with a `WorkflowException`. The answer stays accepted, so an
+input-less `resume()` recovers the run once the node reaches that wait again.
+Never skip a wait with `isResuming()`: call it and read what it returns. Code
+between waits runs again whenever the node does, so keep side effects inside
+`memoize()`.
 
 ### Wait for an external event — `awaitEvent()`
 
@@ -1214,8 +1228,9 @@ $workflow = Workflow::make()
 `AsyncBranchRunner` runs branches as concurrent Amp futures while keeping linear (non-parallel) nodes sequential as usual. A subclass can choose it in the `branchRunner()` hook instead of the setter.
 
 The branches share the workflow's nodes. A node holds the context of the step it
-runs, so two branches running concurrently must not reach the same node: give
-each branch its own event and node, or keep the sequential runner. Keep durable
+runs, so two branches running concurrently must not reach the same node: a branch
+that enters a node another branch is running fails the run with `WorkflowException`.
+Give each branch its own event and node, or keep the sequential runner. Keep durable
 branch data in `WorkflowState` or branch events; services in the resources are
 shared by every branch.
 

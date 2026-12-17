@@ -319,6 +319,34 @@ class SuspendTypesTest extends TestCase
         $request->validate(ResumeInput::expired($request));
     }
 
+    public function test_an_answer_after_the_deadline_is_refused_and_the_wait_expires(): void
+    {
+        $persistence = new InMemoryPersistence();
+        $workflow = fn (): Workflow => Workflow::make(workflowId: 'event-late-answer')
+            ->setPersistence($persistence)
+            ->addNodes([
+                new NodeOne(),
+                new WaitForEventWithTimeoutNode(new DateTimeImmutable('-1 minute')),
+                new NodeThree(),
+            ]);
+        $workflow()->run();
+        $before = serialize($persistence);
+
+        try {
+            $workflow()->run(\NeuronAI\Workflow\Executor\ExecutionRequest::resume(['user_id' => 7]));
+            $this->fail('An answer that arrives after the deadline must be refused.');
+        } catch (\NeuronAI\Exceptions\WorkflowRefusedException $refused) {
+            $this->assertSame(\NeuronAI\Workflow\RefusalReason::NotAwaited, $refused->reason);
+            $this->assertStringContainsString('arrived after its deadline', $refused->getMessage());
+            $this->assertSame($before, serialize($persistence));
+        }
+
+        $state = $workflow()->run(\NeuronAI\Workflow\Executor\ExecutionRequest::resume());
+
+        $this->assertTrue($state->get('timed_out'));
+        $this->assertFalse($state->has('received_payload'));
+    }
+
     public function test_wait_for_event_request_carries_deadline(): void
     {
         // The deadline is an OUTBOUND term on the request (the node declares it;

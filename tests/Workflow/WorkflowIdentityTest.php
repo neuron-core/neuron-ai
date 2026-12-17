@@ -11,6 +11,7 @@ use NeuronAI\Exceptions\RunInFlightException;
 use NeuronAI\Exceptions\StaleWorkflowRunException;
 use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Tests\Support\ExecutorTestHelpers;
+use NeuronAI\Tests\Workflow\Executor\Stub\IgnitionStartEvent;
 use NeuronAI\Tests\Workflow\Executor\Stub\MemoizingNode;
 use NeuronAI\Tests\Workflow\Stub\InterruptableNode;
 use NeuronAI\Tests\Workflow\Stub\KeyedWorkflow;
@@ -28,11 +29,13 @@ use NeuronAI\Workflow\Persistence\InMemoryPersistence;
 use NeuronAI\Workflow\Persistence\PhpSerializer;
 use NeuronAI\Workflow\Workflow;
 use NeuronAI\Workflow\WorkflowResources;
+use NeuronAI\Workflow\WorkflowRunSnapshot;
 use NeuronAI\Workflow\WorkflowState;
 use NeuronAI\Workflow\WorkflowStatus;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
+use stdClass;
 
 use function date;
 use function time;
@@ -704,6 +707,52 @@ class WorkflowIdentityTest extends TestCase
         $this->assertNull($persistence->get('thread_1', '__control'));
     }
 
+    /** @return iterable<string, array{Closure(Workflow): mixed}> */
+    public static function recoveringStartsForAnotherReport(): iterable
+    {
+        yield 'an explicit recovering start' => [static fn (Workflow $workflow): mixed => $workflow->run(
+            ExecutionRequest::start(new IgnitionStartEvent('B'), recoverFailed: true),
+        )];
+        yield 'a bare run with that report as start event' => [
+            static fn (Workflow $workflow): mixed => $workflow->setStartEvent(new IgnitionStartEvent('B'))->run(),
+        ];
+    }
+
+    #[DataProvider('recoveringStartsForAnotherReport')]
+    public function test_a_recovering_start_for_another_input_is_refused_and_keeps_the_failed_run(Closure $startReportB): void
+    {
+        $persistence = new InMemoryPersistence();
+        $log = (object) ['reports' => [], 'crash' => true];
+        $failed = $this->failReport($persistence, $log, 'A');
+
+        try {
+            $startReportB($this->reportWorkflow($persistence, $log));
+            $this->fail('A start for report B must not finish report A.');
+        } catch (RunInFlightException $e) {
+            $this->assertSame($failed->runId, $e->runId);
+            $this->assertSame(WorkflowStatus::Failed, $e->status);
+            $this->assertStringContainsString("run(ExecutionRequest::resume(null, '{$failed->runId}', 1))", $e->getMessage());
+            $this->assertStringContainsString("abandon('{$failed->runId}', 1)", $e->getMessage());
+        }
+
+        $this->assertSame(['A'], $log->reports);
+        $this->assertSame(WorkflowStatus::Failed, $this->reportWorkflow($persistence, $log)->inspect()?->status);
+    }
+
+    public function test_a_recovering_start_with_the_same_input_recovers_the_failed_run(): void
+    {
+        $persistence = new InMemoryPersistence();
+        $log = (object) ['reports' => [], 'crash' => true];
+        $failed = $this->failReport($persistence, $log, 'A');
+
+        $state = $this->reportWorkflow($persistence, $log)
+            ->run(ExecutionRequest::start(new IgnitionStartEvent('A'), recoverFailed: true));
+
+        $this->assertSame('A', $state->get('report'));
+        $this->assertSame($failed->runId, $state->getRunId());
+        $this->assertSame(['A', 'A'], $log->reports);
+    }
+
     public function test_ignition_refuses_a_running_generation_without_a_lease(): void
     {
         // Without a lease deadline nothing distinguishes a crashed process
@@ -817,7 +866,7 @@ class WorkflowIdentityTest extends TestCase
             $this->assertSame(WorkflowStatus::Failed, $e->status);
             $this->assertSame(1, $e->executionAttempt);
             $this->assertStringContainsString(
-                'failed, but a concurrent process changed it while it was being superseded. Retry the ignition.',
+                'If a concurrent process changed it while this start was superseding it, retry the start.',
                 $e->getMessage(),
             );
         }
@@ -826,6 +875,44 @@ class WorkflowIdentityTest extends TestCase
         $control = $this->loadControl($persistence);
         $this->assertSame($crashedRecord->context?->runId, $control->runId);
         $this->assertSame(2, $control->executionAttempt);
+    }
+
+    /**
+     * A report workflow keyed by customer, whose only step fails the first time.
+     */
+    protected function reportWorkflow(InMemoryPersistence $persistence, stdClass $log): Workflow
+    {
+        return Workflow::make('customer-42')->setPersistence($persistence)->addNode(new class ($log) extends Node {
+            public function __construct(protected stdClass $log)
+            {
+            }
+
+            public function __invoke(IgnitionStartEvent $event, WorkflowState $state): StopEvent
+            {
+                $this->log->reports[] = $event->message;
+                if ($this->log->crash) {
+                    $this->log->crash = false;
+                    throw new RuntimeException('Renderer timed out');
+                }
+
+                $state->set('report', $event->message);
+                return new StopEvent();
+            }
+        });
+    }
+
+    protected function failReport(InMemoryPersistence $persistence, stdClass $log, string $report): WorkflowRunSnapshot
+    {
+        try {
+            $this->reportWorkflow($persistence, $log)->run(ExecutionRequest::start(new IgnitionStartEvent($report)));
+            $this->fail("Report {$report} should fail.");
+        } catch (RuntimeException) {
+        }
+
+        $failed = $this->reportWorkflow($persistence, $log)->inspect();
+        $this->assertInstanceOf(WorkflowRunSnapshot::class, $failed);
+
+        return $failed;
     }
 
     protected function seedRunningGeneration(InMemoryPersistence $persistence, ?int $leaseExpiresAt): void

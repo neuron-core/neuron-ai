@@ -149,7 +149,7 @@ class DurableExecutorTest extends TestCase
         // Paused steps are retained for resume (cleanup only runs on completion)
         $this->assertNotNull($persistence->get($workflowId, $this->stepKey($workflow, DurableNodeA::class . '-0')));
 
-        // Resume — deliver the payload (node B just checks isResuming()).
+        // Resume — deliver the payload to the wait node B reaches again.
         CountableNode::resetExecutionCount();
         $workflow2 = Workflow::make(workflowId: $workflowId)
             ->addNodes([

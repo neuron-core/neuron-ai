@@ -38,7 +38,8 @@ class ApprovalRequest extends WaitForEventRequest
     /**
      * @param string                 $message   Human-readable reason for the interruption
      * @param Action[]               $actions   Actions requiring approval
-     * @param DateTimeImmutable|null $expiresAt Optional auto-resolve deadline (e.g. auto-reject)
+     * @param DateTimeImmutable|null $expiresAt Optional deadline: the node that raised the request
+     *                                          decides what its passing does. ToolNode sets none.
      * @throws WorkflowException When two actions share an id — the decision payload is keyed
      *                           by action id, so a duplicate action would be forever
      *                           undecidable (a silent deadlock).

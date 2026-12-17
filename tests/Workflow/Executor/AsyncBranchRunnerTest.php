@@ -6,6 +6,7 @@ namespace NeuronAI\Tests\Workflow\Executor;
 
 use Generator;
 use NeuronAI\Chat\Messages\Stream\Chunks\TextChunk;
+use NeuronAI\Exceptions\WorkflowException;
 use NeuronAI\Tests\Support\ExecutorTestHelpers;
 use NeuronAI\Tests\Workflow\Executor\Stub\ChunkEvent;
 use NeuronAI\Tests\Workflow\Executor\Stub\DocumentParallelEvent;
@@ -14,6 +15,7 @@ use NeuronAI\Tests\Workflow\Executor\Stub\ImageProcessEvent;
 use NeuronAI\Tests\Workflow\Executor\Stub\ImageProcessNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\MergeNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\SummaryProcessEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\TextBranchesFork;
 use NeuronAI\Tests\Workflow\Executor\Stub\TextProcessEvent;
 use NeuronAI\Tests\Workflow\Executor\Stub\TextProcessNode;
 use NeuronAI\Tests\Workflow\Stub\NodeOne;
@@ -178,6 +180,43 @@ class AsyncBranchRunnerTest extends TestCase
         }
 
         $this->assertSame(['text.start', 'image.start', 'image.failed'], $trace->events);
+    }
+
+    public function test_a_branch_cannot_enter_a_node_another_branch_is_running(): void
+    {
+        $shared = new class () extends Node {
+            public function __invoke(TextProcessEvent $event, WorkflowState $state): StopEvent
+            {
+                delay(0.001);
+
+                return new StopEvent($this->branchId);
+            }
+        };
+        $workflow = Workflow::make('shared-node')->addNodes([new TextBranchesFork(), $shared, new MergeNode()]);
+
+        try {
+            $state = $this->execute($workflow);
+            $this->fail('Branch text read ' . $state->get('analysis')['text'] . ' as its own branch.');
+        } catch (WorkflowException $e) {
+            $this->assertStringContainsString('is already running in another branch', $e->getMessage());
+            $this->assertStringContainsString('give each branch its own event and node, or use SequentialBranchRunner', $e->getMessage());
+        }
+    }
+
+    public function test_branches_take_turns_on_a_node_they_share_in_the_default_runner(): void
+    {
+        $shared = new class () extends Node {
+            public function __invoke(TextProcessEvent $event, WorkflowState $state): StopEvent
+            {
+                delay(0.001);
+
+                return new StopEvent($this->branchId);
+            }
+        };
+
+        $state = Workflow::make('shared-node')->addNodes([new TextBranchesFork(), $shared, new MergeNode()])->run();
+
+        $this->assertSame(['text' => 'text', 'image' => 'image'], $state->get('analysis'));
     }
 
     public function test_branch_state_is_isolated_and_merged(): void

@@ -100,6 +100,23 @@ final class WorkflowControl
     }
 
     /**
+     * A record a later release wrote may carry fields this one does not know:
+     * they are left out, so a rollback still moves the runs that release left.
+     *
+     * @param array<string, mixed> $data
+     */
+    public function __unserialize(array $data): void
+    {
+        $this->runId = $data['runId'];
+        $this->status = $data['status'];
+        $this->executionAttempt = $data['executionAttempt'];
+        $this->leaseExpiresAt = $data['leaseExpiresAt'];
+        $this->nextInterruptId = $data['nextInterruptId'];
+        $this->interrupt = $data['interrupt'];
+        $this->pendingSteps = $data['pendingSteps'];
+    }
+
+    /**
      * @param array<string, mixed> $changes
      */
     protected function with(array $changes): self

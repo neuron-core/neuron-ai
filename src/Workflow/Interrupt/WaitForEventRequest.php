@@ -68,13 +68,20 @@ class WaitForEventRequest extends InterruptRequest
             );
         }
 
-        if (
-            $input->kind === ResumeType::Expired
-            && $this->expiresAt instanceof DateTimeImmutable
-            && $this->expiresAt->getTimestamp() > time()
-        ) {
+        if (!$this->expiresAt instanceof DateTimeImmutable) {
+            return;
+        }
+
+        $due = $this->expiresAt->getTimestamp() <= time();
+        if ($input->kind === ResumeType::Expired && !$due) {
             throw new WorkflowException(
                 "Expiry input for interrupt {$this->getId()} arrived before its deadline "
+                . $this->expiresAt->format(DateTimeInterface::ATOM) . '.'
+            );
+        }
+        if ($input->kind === ResumeType::Event && $due) {
+            throw new WorkflowException(
+                "Answer for interrupt {$this->getId()} arrived after its deadline "
                 . $this->expiresAt->format(DateTimeInterface::ATOM) . '.'
             );
         }

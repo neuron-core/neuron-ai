@@ -10,7 +10,10 @@ namespace NeuronAI\Workflow;
  */
 enum RefusalReason: string
 {
-    /** A start found the workflow ID held by a run that is not dead. */
+    /**
+     * A start found the workflow ID held by a run that is not dead, or a
+     * recovering start found it held by a failed run another start event began.
+     */
     case RunInFlight = 'run_in_flight';
 
     /** A continuation found no run to continue. */

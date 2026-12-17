@@ -75,7 +75,7 @@ Consumers detect multimodality on the **value** (`$call->getResult() instanceof 
 
 ## Approval
 
-A tool declares its own intrinsic risk through the protected `approvalPolicy(): bool|string` hook (default `false`); a string counts as `true` and doubles as the approval reason shown to the approver. Declarations are live: `ToolNode` asks every tool on every call, with the call's inputs bound, so the answer cannot drift across a suspend/resume boundary. There is no middleware and no agent-level switch to attach.
+A tool declares its own intrinsic risk through the protected `approvalPolicy(): bool|string` hook (default `false`); a string counts as `true` and doubles as the approval reason shown to the approver. Declarations are live: `ToolNode` asks every tool on every call, with the call's inputs bound. The calls a batch holds for approval are recorded when the approval opens, so a policy that changes while it waits cannot release a call the approver rejects. There is no middleware and no agent-level switch to attach.
 
 ```php
 class TransferMoneyTool extends Tool

@@ -88,24 +88,29 @@ class RunInFlightExceptionTest extends TestCase
         );
     }
 
-    public function test_a_failed_run_changed_concurrently_asks_for_a_retry(): void
+    public function test_a_failed_run_names_its_exits_and_a_retry(): void
     {
         $exception = new RunInFlightException('thread-1', 'run-a', WorkflowStatus::Failed, 2);
 
         $this->assertSame(
-            self::PREFIX . ' failed, but a concurrent process changed it while it was being superseded. Retry the ignition.',
+            self::PREFIX . ' failed and still holds it: a recovering start continues a failed run only when the same '
+            . "start event began it. Continue it with run(ExecutionRequest::resume(null, 'run-a', 2)), or discard it "
+            . "with abandon('run-a', 2) and start again. If a concurrent process changed it while this start was "
+            . 'superseding it, retry the start.',
             $exception->getMessage()
         );
     }
 
-    public function test_a_running_run_without_lease_explains_takeover(): void
+    public function test_a_running_run_without_lease_names_both_exits_and_when_they_are_safe(): void
     {
         $exception = new RunInFlightException('thread-1', 'run-a', WorkflowStatus::Running, 2);
 
         $this->assertSame(
             self::PREFIX . ' is marked running with no lease, so a crashed process cannot be told apart from a live one. '
-            . 'If it died, run(ExecutionRequest::resume()) takes the run over; setLeaseTimeout() lets a later ignition '
-            . 'supersede dead runs automatically.',
+            . "If its process is gone, run(ExecutionRequest::resume(null, 'run-a', 2)) continues it from where it "
+            . "stopped, or abandon('run-a', 2) discards it. Doing either while the process still runs makes its work "
+            . 'run twice or get thrown away. To let future runs recover on their own, set a lease with '
+            . 'setLeaseTimeout() before starting them.',
             $exception->getMessage()
         );
     }

@@ -22,9 +22,9 @@ use RuntimeException;
 use Spatie\Fork\Fork;
 
 use function class_exists;
-use function extension_loaded;
 use function file_get_contents;
 use function file_put_contents;
+use function function_exists;
 use function is_file;
 use function sys_get_temp_dir;
 use function tempnam;
@@ -37,8 +37,8 @@ class ParallelToolHooksTest extends TestCase
 {
     protected function setUp(): void
     {
-        if (!extension_loaded('pcntl') || !extension_loaded('posix') || !class_exists(Fork::class)) {
-            $this->markTestSkipped('Parallel tool hooks require pcntl, posix and spatie/fork.');
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill') || !class_exists(Fork::class)) {
+            $this->markTestSkipped('Parallel tool hooks require pcntl_fork, posix_kill and spatie/fork.');
         }
     }
 

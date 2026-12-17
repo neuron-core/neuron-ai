@@ -37,7 +37,9 @@ use Throwable;
 
 use function array_diff_key;
 use function array_filter;
+use function array_intersect_key;
 use function array_key_exists;
+use function array_map;
 use function array_values;
 use function count;
 use function in_array;
@@ -148,7 +150,7 @@ class ToolNode extends Node implements AgentNodeInterface
      */
     protected function resolveToolApprovals(ToolCallMessage $message, AgentState $state, AgentResources $resources): bool
     {
-        $gated = $this->filterToolsRequiringApproval($message->getToolCalls(), $resources->tools);
+        $gated = $this->gatedCalls($message->getToolCalls(), $resources->tools);
 
         if ($gated === []) {
             return false;
@@ -297,10 +299,48 @@ class ToolNode extends Node implements AgentNodeInterface
     }
 
     /**
-     * The question is always answered by the LIVE tool, so the answer cannot
-     * drift across a suspend/resume boundary. A string decision counts as
-     * true and doubles as the approval reason shown to the approver. An
-     * unresolvable call is never gated: execution will fail loudly instead.
+     * The calls the gate holds are the ones the approver was shown: recorded by
+     * the pass that held them, so a policy that changes while the approval is
+     * open cannot release a call its answer rejects. A batch nothing holds
+     * records nothing, and an approval opened before the gate was recorded is
+     * answered against the live policy.
+     *
+     * @param ToolCall[] $calls
+     * @return ToolCall[]
+     * @throws ToolException
+     * @throws WorkflowException
+     */
+    protected function gatedCalls(array $calls, ToolRegistry $tools): array
+    {
+        $reasons = $this->recallMemo('approval.gated');
+
+        if ($reasons === null) {
+            $gated = $this->filterToolsRequiringApproval($calls, $tools);
+            if ($gated !== [] && !$this->isResuming()) {
+                $this->memoize('approval.gated', static fn (): array => array_map(
+                    static fn (ToolCall $call): ?string => $call->getApprovalReason(),
+                    $gated,
+                ));
+            }
+
+            return $gated;
+        }
+
+        $gated = array_intersect_key($calls, $reasons);
+        foreach ($gated as $index => $call) {
+            if ($reasons[$index] !== null) {
+                $call->setApprovalReason($reasons[$index]);
+            }
+        }
+
+        return $gated;
+    }
+
+    /**
+     * The live tool answers whether a call needs approval, asked when the gate
+     * first holds a batch (gatedCalls() records the answer). A string decision
+     * counts as true and doubles as the approval reason shown to the approver.
+     * An unresolvable call is never gated: execution will fail loudly instead.
      *
      * @param ToolCall[] $calls
      * @return ToolCall[]
@@ -489,7 +529,7 @@ class ToolNode extends Node implements AgentNodeInterface
 
         $this->emit(new ToolCalling($call));
 
-        $memoKey = 'tool.' . ($call->getCallId() ?? $call->getName()) . '.' . $index;
+        $memoKey = $this->toolMemoKey($call, $index);
 
         try {
             $this->checkToolRuns($call, $state, $tools);
@@ -512,6 +552,16 @@ class ToolNode extends Node implements AgentNodeInterface
         } finally {
             $this->emit(new ToolCalled($call));
         }
+    }
+
+    /**
+     * The name a call's records go under, the same on every execution path:
+     * ParallelToolNode settles the calls this node started, and the reverse,
+     * so a turn can recover where forking differs from where it failed.
+     */
+    protected function toolMemoKey(ToolCall $call, int $index): string
+    {
+        return 'tool.' . ($call->getCallId() ?? $call->getName()) . '.' . $index;
     }
 
     /**

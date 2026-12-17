@@ -26,7 +26,7 @@ use NeuronAI\Tools\ToolProperty;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
-use function extension_loaded;
+use function function_exists;
 use function class_exists;
 use function array_values;
 use function escapeshellarg;
@@ -47,9 +47,9 @@ class ParallelToolsTest extends TestCase
 {
     public function setUp(): void
     {
-        // Check if the pcntl and posix extensions are available for parallel execution
-        if (!extension_loaded('pcntl') || !extension_loaded('posix')) {
-            $this->markTestSkipped('pcntl or posix extension is not available. Skipping parallel tool tests.');
+        // Check if the functions the node forks with are available (PHP-FPM disables pcntl_fork)
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill')) {
+            $this->markTestSkipped('pcntl_fork or posix_kill is not available. Skipping parallel tool tests.');
         }
 
         // Check if spatie/fork package is installed for parallel execution

@@ -45,6 +45,7 @@ use Throwable;
 use function getmypid;
 use function hash;
 use function iterator_to_array;
+use function spl_object_id;
 
 /**
  * One admitted execution of a run. From admission until it settles, it owns
@@ -79,6 +80,14 @@ final class Segment
 
     /** The process that admitted the segment: a forked child must never settle its parent's run. */
     protected int|false $processId;
+
+    /**
+     * The nodes running now, by object ID: concurrent branches share the
+     * segment's nodes, and a node holds the context of the one step it runs.
+     *
+     * @var array<int, true>
+     */
+    protected array $runningNodes = [];
 
     public function __construct(
         protected WorkflowRunStore $store,
@@ -433,6 +442,7 @@ final class Segment
      */
     protected function runNode(NodeInterface $node, Event $event, WorkflowState $state, NodeContext $context): Generator
     {
+        $this->enter($node);
         $node->setWorkflowContext($context);
         $branchId = $context->branchId;
         $resources = $this->graph->resources;
@@ -465,8 +475,28 @@ final class Segment
             $outcome = NodeOutcome::Suspended;
             return InterruptEvent::fromRequest($interrupt->getRequest(), $interrupt->wait);
         } finally {
+            unset($this->runningNodes[spl_object_id($node)]);
             $this->report(new WorkflowNodeEnd($node::class, $state, $outcome), $node, $branchId);
         }
+    }
+
+    /**
+     * A branch that entered a running node would take its step context over,
+     * so the branch already inside would record its memos and wait answers
+     * under the other branch's step.
+     *
+     * @throws WorkflowException
+     */
+    protected function enter(NodeInterface $node): void
+    {
+        if (isset($this->runningNodes[spl_object_id($node)])) {
+            throw new WorkflowException(
+                'Node ' . $node::class . ' is already running in another branch, and concurrent branches cannot '
+                . 'share a node: give each branch its own event and node, or use SequentialBranchRunner.'
+            );
+        }
+
+        $this->runningNodes[spl_object_id($node)] = true;
     }
 
     /**

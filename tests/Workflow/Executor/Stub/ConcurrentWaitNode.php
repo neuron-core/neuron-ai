@@ -7,12 +7,15 @@ namespace NeuronAI\Tests\Workflow\Executor\Stub;
 use DateTimeImmutable;
 use NeuronAI\Workflow\Events\StopEvent;
 use NeuronAI\Workflow\Node;
-use NeuronAI\Workflow\WorkflowState;
 use stdClass;
 
 use function Amp\delay;
 
-class ConcurrentWaitNode extends Node
+/**
+ * Waits for an answer named after its branch. Concurrent branches cannot share
+ * a node, so each branch gets its own subclass, handling its own event.
+ */
+abstract class ConcurrentWaitNode extends Node
 {
     public function __construct(
         protected stdClass $trace,
@@ -21,7 +24,7 @@ class ConcurrentWaitNode extends Node
     ) {
     }
 
-    public function __invoke(TextProcessEvent $event, WorkflowState $state): StopEvent
+    protected function waitInOwnBranch(): StopEvent
     {
         $branch = $this->branchId;
         if (!$this->isResuming()) {

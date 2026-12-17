@@ -418,7 +418,7 @@ One workflow ID holds one live run at a time. Starting a new run (a plain `run()
   }
   ```
 
-- A plain `run()` or `events()` on an ID whose last run failed resumes that run from its last completed step, with its original start event: a newer `setStartEvent()` is ignored. This happens when the failed run is still in persistence: with a durable backend, or on the same instance, because the default `InMemoryPersistence` belongs to the instance. Where a retry must start over, start it explicitly. An Agent's `chat()`, `stream()` and `structured()` always start a new run.
+- A plain `run()` or `events()` on an ID whose last run failed resumes that run from its last completed step, when its start event is the one that began the run. With another one, such as a newer `setStartEvent()`, it throws `RunInFlightException` and leaves the failed run in place: finish it with `run(ExecutionRequest::resume())`, or drop it with `abandon()`. This happens when the failed run is still in persistence: with a durable backend, or on the same instance, because the default `InMemoryPersistence` belongs to the instance. Where a retry must start over, start it explicitly. An Agent's `chat()`, `stream()` and `structured()` always start a new run.
 
   Before (3.x, `run()` from guide 12):
 

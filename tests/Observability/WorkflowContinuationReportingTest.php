@@ -14,9 +14,11 @@ use NeuronAI\Chat\Messages\ToolCallMessage;
 use NeuronAI\Chat\Messages\UserMessage;
 use NeuronAI\Observability\ObservabilityEvent;
 use NeuronAI\Testing\FakeAIProvider;
-use NeuronAI\Tests\Workflow\Executor\Stub\ConcurrentWaitNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\DocumentParallelEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\SecondTextProcessEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\SecondTextWaitNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\TextProcessEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\TextWaitNode;
 use NeuronAI\Tests\Workflow\Stub\InterruptableNode;
 use NeuronAI\Tests\Workflow\Stub\NodeOne;
 use NeuronAI\Tests\Workflow\Stub\NodeThree;
@@ -132,7 +134,7 @@ class WorkflowContinuationReportingTest extends TestCase
         $fork = new class () extends Node {
             public function __invoke(StartEvent $event, WorkflowState $state): DocumentParallelEvent
             {
-                return new DocumentParallelEvent(['b' => new TextProcessEvent(), 'a' => new TextProcessEvent()]);
+                return new DocumentParallelEvent(['b' => new SecondTextProcessEvent(), 'a' => new TextProcessEvent()]);
             }
         };
         $join = new class () extends Node {
@@ -144,7 +146,7 @@ class WorkflowContinuationReportingTest extends TestCase
         $trace = (object) ['events' => []];
         $events = [];
         $workflow = Workflow::make('test-workflow')->setBranchRunner(new AsyncBranchRunner())
-            ->addNodes([$fork, new ConcurrentWaitNode($trace), $join]);
+            ->addNodes([$fork, new TextWaitNode($trace), new SecondTextWaitNode($trace), $join]);
         $workflow->subscribe(ObservabilityEvent::class, function (ObservabilityEvent $event) use (&$events): void {
             if ($event instanceof WorkflowInterrupted) {
                 $request = $event->state->getInterruptRequest();

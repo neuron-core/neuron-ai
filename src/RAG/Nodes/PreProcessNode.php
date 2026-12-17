@@ -10,11 +10,14 @@ use NeuronAI\Agent\ClosesOpenTurn;
 use NeuronAI\Agent\Events\AgentStartEvent;
 use NeuronAI\Agent\InferenceRequest;
 use NeuronAI\Agent\Nodes\AgentNodeInterface;
+use NeuronAI\Chat\Messages\AssistantMessage;
 use NeuronAI\Chat\Messages\Message;
+use NeuronAI\Providers\ProviderResponse;
 use NeuronAI\RAG\Events\QueryPreProcessedEvent;
 use NeuronAI\RAG\Observability\PreProcessed;
 use NeuronAI\RAG\Observability\PreProcessing;
 use NeuronAI\RAG\PreProcessor\PreProcessorInterface;
+use NeuronAI\Workflow\Events\StopEvent;
 use NeuronAI\Workflow\Node;
 
 use function end;
@@ -37,9 +40,10 @@ class PreProcessNode extends Node implements AgentNodeInterface
     }
 
     /**
-     * Apply preprocessors sequentially to the query.
+     * Apply preprocessors sequentially to the query. A run that brings no
+     * message to an answered thread ends first, as in AgentStartNode.
      */
-    public function __invoke(AgentStartEvent $event, AgentState $state, AgentResources $resources): QueryPreProcessedEvent
+    public function __invoke(AgentStartEvent $event, AgentState $state, AgentResources $resources): QueryPreProcessedEvent|StopEvent
     {
         $state->resetToolRuns();
         $state->request = new InferenceRequest(
@@ -48,6 +52,14 @@ class PreProcessNode extends Node implements AgentNodeInterface
             options: $event->options,
             context: $resources->context,
         );
+
+        $answer = $this->lastAnswer($resources->history);
+        if ($state->request->messages === [] && $answer instanceof AssistantMessage) {
+            $state->setResponse(new ProviderResponse($answer));
+
+            return new StopEvent();
+        }
+
         $messages = $event->messages;
         $query = $messages === [] ? $resources->history->getLastMessage() : end($messages);
 

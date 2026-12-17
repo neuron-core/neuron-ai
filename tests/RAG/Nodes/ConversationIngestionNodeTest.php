@@ -145,6 +145,21 @@ class ConversationIngestionNodeTest extends TestCase
         $store->assertHasDocumentWithContent("User: Hello\nAssistant: Hello.");
     }
 
+    public function test_a_run_with_no_message_on_an_answered_thread_stores_nothing(): void
+    {
+        $store = new FakeVectorStore();
+        $provider = new FakeAIProvider(new AssistantMessage('Hello.'));
+        $messages = new InMemoryMessageStore();
+        $persistence = new InMemoryPersistence();
+        $this->agent($store, $provider)->setMessageStore($messages)->setPersistence($persistence)->chat(new UserMessage('Hello'));
+
+        $state = $this->agent($store, $provider)->setMessageStore($messages)->setPersistence($persistence)->run();
+
+        $this->assertSame('Hello.', $state->getMessage()?->getContent());
+        $provider->assertCallCount(1);
+        $store->assertDocumentCount(1);
+    }
+
     public function test_failed_inference_does_not_ingest(): void
     {
         $store = new FakeVectorStore();

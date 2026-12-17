@@ -16,11 +16,11 @@ use NeuronAI\Exceptions\ToolRunsExceededException;
 use NeuronAI\Tools\ApprovalState;
 use NeuronAI\Tools\ToolCall;
 use NeuronAI\Tools\ToolInterface;
+use NeuronAI\Tools\ToolOutput;
 use NeuronAI\Tools\ToolRegistry;
 use Spatie\Fork\Fork;
 use Throwable;
 
-use function array_map;
 use function array_diff_key;
 use function array_values;
 use function class_exists;
@@ -62,6 +62,9 @@ class ParallelToolNode extends ToolNode
     }
 
     /**
+     * Earlier releases recorded a forked batch whole: such a batch settles from
+     * its record wherever the turn recovers, forking or not.
+     *
      * @param array<int, ToolCall> $calls
      * @param string $messageId The ToolCallMessage holding the calls, carried by their chunks.
      * @return Generator<int, ToolCallChunk|ToolResultChunk, mixed, array<int, ToolCall>>
@@ -71,26 +74,29 @@ class ParallelToolNode extends ToolNode
      */
     protected function executeLocalTools(array $calls, string $messageId, AgentState $state, ToolRegistry $tools): Generator
     {
+        $recordedBatch = $this->recallMemo('parallel.tools') !== null
+            || $this->recallMemo('parallel.tools.started') === true;
+
         // Sequential fallbacks: forking unavailable (Windows, or the pcntl functions
         // PHP-FPM disables on Debian and Ubuntu), no posix_kill (spatie/fork then
         // ends a child with exit(), which destroys the connections it inherited and
         // closes them for the parent too), spatie/fork not installed, or a single
         // call not worth forking for.
-        if (!function_exists('pcntl_fork')) {
+        if (!$recordedBatch && !function_exists('pcntl_fork')) {
             return yield from parent::executeLocalTools($calls, $messageId, $state, $tools);
         }
 
-        if (!function_exists('posix_kill')) {
+        if (!$recordedBatch && !function_exists('posix_kill')) {
             return yield from parent::executeLocalTools($calls, $messageId, $state, $tools);
         }
 
-        if (!class_exists(Fork::class)) {
+        if (!$recordedBatch && !class_exists(Fork::class)) {
             return yield from parent::executeLocalTools($calls, $messageId, $state, $tools);
         }
 
         $calls = array_diff_key($calls, $this->filterDeferredCalls($calls));
 
-        if (count($calls) <= 1) {
+        if (!$recordedBatch && count($calls) <= 1) {
             return yield from parent::executeLocalTools($calls, $messageId, $state, $tools);
         }
 
@@ -131,72 +137,7 @@ class ParallelToolNode extends ToolNode
         }
 
         if ($runnable !== []) {
-            $runnableCalls = array_values($runnable);
-            $runnableKeys = array_keys($runnable);
-            $replayed = $this->recallMemo('parallel.tools') !== null;
-
-            $serializedResults = $this->memoizeAtMostOnce('parallel.tools', function () use ($runnableCalls, $tools): array {
-                // Resolve parent-side, before forking.
-                $resolved = [];
-                foreach ($runnableCalls as $pos => $call) {
-                    $resolved[$pos] = $this->resolveTool($call, $tools);
-                }
-
-                // Fork children return the serialized RESULT only — the
-                // tool object and its dependencies never cross the process boundary.
-                $beforeChild = $this->beforeChild;
-                $afterChild = $this->afterChild;
-                return $this->runInChildProcesses(
-                    array_map(
-                        fn (ToolInterface $tool): Closure => function () use ($tool, $beforeChild, $afterChild): string {
-                            try {
-                                if ($beforeChild instanceof Closure) {
-                                    $beforeChild();
-                                }
-
-                                try {
-                                    $tool->execute();
-                                } finally {
-                                    if ($afterChild instanceof Closure) {
-                                        $afterChild();
-                                    }
-                                }
-
-                                return serialize($tool->getResult());
-                            } catch (Throwable $exception) {
-                                return serialize([
-                                    'error' => true,
-                                    'exception_class' => $exception::class,
-                                    'exception_message' => $exception->getMessage(),
-                                    'exception_code' => $exception->getCode(),
-                                    'tool_name' => $tool->getName(),
-                                ]);
-                            }
-                        },
-                        $resolved
-                    )
-                );
-            }, fn (): array => array_map(
-                fn (ToolCall $call): string => serialize($this->interruptedResult($call)),
-                $runnableCalls,
-            ));
-
-            foreach ($serializedResults as $pos => $serializedResult) {
-                $data = unserialize($serializedResult);
-                $call = $runnableCalls[$pos];
-
-                if (is_array($data) && isset($data['error']) && $data['error'] === true) {
-                    // The original exception lives in the child process: report what it was.
-                    $this->settleChildFailure(new ToolException(
-                        "Tool {$data['tool_name']} failed with {$data['exception_class']}: {$data['exception_message']}",
-                        (int) $data['exception_code'],
-                    ), $call, $replayed);
-                } else {
-                    $call->setResult($data);
-                }
-
-                $executedCalls[$runnableKeys[$pos]] = $call;
-            }
+            $executedCalls += $recordedBatch ? $this->settleRecordedBatch($runnable) : $this->runConcurrently($runnable, $tools);
         }
 
         // Results go out in the original call order: rejected calls
@@ -213,23 +154,179 @@ class ParallelToolNode extends ToolNode
     }
 
     /**
-     * A child's exception is recorded with its batch, so a replay would raise it
-     * on every recovery. The first pass fails the run with it; a replay settles
-     * the call like any other whose outcome nobody knows.
+     * Each call keeps the records ToolNode keeps for it, written here in the
+     * parent: its start before any child forks, its result once the children
+     * return. A turn recovered here or on the sequential path therefore
+     * settles the same calls: a recorded result is restored, a call started
+     * without one is reported interrupted, and only calls never started run.
+     * A child's failure fails the run once the other children's results are
+     * recorded: they finished too.
      *
-     * @throws ToolException
+     * @param array<int, ToolCall> $runnable
+     * @return array<int, ToolCall>
+     * @throws Throwable
      */
-    protected function settleChildFailure(ToolException $failure, ToolCall $call, bool $replayed): void
+    protected function runConcurrently(array $runnable, ToolRegistry $tools): array
     {
-        try {
-            $this->handleError($failure, $call);
-        } catch (ToolException $e) {
-            if (!$replayed) {
-                throw $e;
+        $starting = [];
+        foreach ($runnable as $index => $call) {
+            $memoKey = $this->toolMemoKey($call, $index);
+            $recorded = $this->recallMemo($memoKey);
+
+            if ($recorded !== null) {
+                $call->setResult($recorded);
+            } elseif ($this->recallMemo("{$memoKey}.started") === true) {
+                $call->setResult($this->memoize($memoKey, fn (): string|ToolOutput => $this->interruptedResult($call)));
+            } else {
+                $this->memoize("{$memoKey}.started", fn (): bool => true);
+                $starting[$index] = $call;
+            }
+        }
+
+        $failure = null;
+        foreach ($this->runInChildren($starting, $tools) as $index => $outcome) {
+            $call = $starting[$index];
+            try {
+                $call->setResult($this->memoize($this->toolMemoKey($call, $index), function () use ($outcome, $call): string|ToolOutput {
+                    if ($outcome instanceof ToolException) {
+                        $this->handleError($outcome, $call);
+
+                        return $call->getResult();
+                    }
+
+                    return $outcome;
+                }));
+            } catch (Throwable $e) {
+                $failure ??= $e;
+            }
+        }
+
+        if ($failure instanceof Throwable) {
+            throw $failure;
+        }
+
+        return $runnable;
+    }
+
+    /**
+     * Releases up to 4.1.34 recorded a forked batch whole, under one memo, and
+     * a turn that failed under them may recover after the upgrade. Its record
+     * settles it: results restored by position, a child failure reported
+     * interrupted unless the error handler turns it into a result, and every
+     * call interrupted when the batch died before its record.
+     *
+     * @param array<int, ToolCall> $runnable
+     * @return array<int, ToolCall>
+     * @throws Throwable
+     */
+    protected function settleRecordedBatch(array $runnable): array
+    {
+        $results = $this->recallMemo('parallel.tools');
+
+        foreach (array_values($runnable) as $position => $call) {
+            $outcome = $results === null ? $this->interruptedResult($call) : $this->childOutcome($results[$position]);
+
+            if (!$outcome instanceof ToolException) {
+                $call->setResult($outcome);
+                continue;
             }
 
-            $call->setResult($this->interruptedResult($call));
+            try {
+                $this->handleError($outcome, $call);
+            } catch (ToolException) {
+                $call->setResult($this->interruptedResult($call));
+            }
         }
+
+        return $runnable;
+    }
+
+    /**
+     * Runs each call in a child of its own, its tool resolved in the parent
+     * before forking. spatie/fork returns the outcomes in the order the
+     * children finished: they come back in call order, so the parent records
+     * them in the same order every time.
+     *
+     * @param array<int, ToolCall> $calls
+     * @return array<int, string|ToolOutput|ToolException> Each call's result, or the failure its child reported, in call order.
+     * @throws ToolException
+     */
+    protected function runInChildren(array $calls, ToolRegistry $tools): array
+    {
+        if ($calls === []) {
+            return [];
+        }
+
+        $tasks = [];
+        foreach ($calls as $call) {
+            $tasks[] = $this->childTask($this->resolveTool($call, $tools));
+        }
+
+        $indexes = array_keys($calls);
+        $outcomes = [];
+        foreach ($this->runInChildProcesses($tasks) as $position => $serialized) {
+            $outcomes[$indexes[$position]] = $this->childOutcome($serialized);
+        }
+
+        ksort($outcomes);
+
+        return $outcomes;
+    }
+
+    /**
+     * A child returns the serialized result only: the tool object and its
+     * dependencies never cross the process boundary.
+     *
+     * @return Closure(): string
+     */
+    protected function childTask(ToolInterface $tool): Closure
+    {
+        $beforeChild = $this->beforeChild;
+        $afterChild = $this->afterChild;
+
+        return function () use ($tool, $beforeChild, $afterChild): string {
+            try {
+                if ($beforeChild instanceof Closure) {
+                    $beforeChild();
+                }
+
+                try {
+                    $tool->execute();
+                } finally {
+                    if ($afterChild instanceof Closure) {
+                        $afterChild();
+                    }
+                }
+
+                return serialize($tool->getResult());
+            } catch (Throwable $exception) {
+                return serialize([
+                    'error' => true,
+                    'exception_class' => $exception::class,
+                    'exception_message' => $exception->getMessage(),
+                    'exception_code' => $exception->getCode(),
+                    'tool_name' => $tool->getName(),
+                ]);
+            }
+        };
+    }
+
+    /**
+     * What a child returned: the call's result, or the failure it reported.
+     * The original exception lives in the child process, so the failure names it.
+     */
+    protected function childOutcome(string $serialized): string|ToolOutput|ToolException
+    {
+        $data = unserialize($serialized);
+
+        if (is_array($data) && ($data['error'] ?? false) === true) {
+            return new ToolException(
+                "Tool {$data['tool_name']} failed with {$data['exception_class']}: {$data['exception_message']}",
+                (int) $data['exception_code'],
+            );
+        }
+
+        return $data;
     }
 
     /**

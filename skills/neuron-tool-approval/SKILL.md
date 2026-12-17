@@ -262,9 +262,10 @@ Why this works as one endpoint:
 
 Treat `message` and `decisions` as mutually exclusive in the request body (400 if both). Serialize with `->jsonSerialize()` explicitly — framework serializers (e.g. Symfony's) would otherwise reflect over the object and produce a different shape than documented.
 
-A pending decision has no clock of its own: a suspended run holds no lease, so
-the approval can arrive minutes or days later unless the request carries an
-`expiresAt`. To end the turn instead of deciding, see [Canceling a Turn](#canceling-a-turn).
+A pending decision has no clock of its own: a suspended run holds no lease and
+`ToolNode` sets no deadline on the approval, so it can arrive minutes or days later.
+To end a turn that waited too long, cancel it with `cancelToolCalls()` (see
+[Canceling a Turn](#canceling-a-turn)).
 `abandon()` refuses while an approval is pending, because the next turn would
 answer the pre-suspend tool call with an interruption error instead of the user's
 decision; `resetConversation()` wipes the history and frees the thread instead.

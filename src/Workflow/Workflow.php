@@ -17,8 +17,8 @@ use NeuronAI\Workflow\Events\StartEvent;
 use NeuronAI\Workflow\Executor\ExecutionRequest;
 use NeuronAI\Workflow\Exporter\ConsoleExporter;
 use NeuronAI\Workflow\Interrupt\InputTranslatorInterface;
-
 use Throwable;
+
 use function array_merge;
 use function is_array;
 use function array_map;

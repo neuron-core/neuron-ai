@@ -403,6 +403,31 @@ class Agent extends Workflow implements AgentInterface
     }
 
     /**
+     * A recovering start without messages brings no input of its own, so on a
+     * failed turn it continues that turn, whatever message began it: the bare
+     * run() and events() recovery. The continuation is fenced on the run read
+     * here, so a run that changes in between is refused, never replaced.
+     *
+     * @return Generator<int, object, mixed, AgentState>
+     * @throws WorkflowException
+     * @throws Throwable
+     */
+    protected function execute(string $workflowId, ?ExecutionRequest $request): Generator
+    {
+        $request ??= ExecutionRequest::start(recoverFailed: true);
+
+        if ($request->starting && $request->recoverFailed && $request->runId === null) {
+            $event = $request->event() ?? $this->getStartEvent();
+            $run = $event instanceof AgentStartEvent && $event->messages === [] ? $this->getEngine()->inspect($workflowId) : null;
+            if ($run?->status === WorkflowStatus::Failed) {
+                $request = ExecutionRequest::resume(null, $run->runId, $run->executionAttempt);
+            }
+        }
+
+        return yield from parent::execute($workflowId, $request);
+    }
+
+    /**
      * A new turn starts a new run — to continue a suspended run use
      * {@see run()}. Runs eagerly to completion; the returned state
      * surfaces an approval pause via {@see WorkflowState::isInterrupted()}.

@@ -16,11 +16,6 @@ class DurableInterruptNodeB extends CountableNode
         $this->recordExecution();
         $state->set('step_b_executed', true);
 
-        if ($this->isResuming()) {
-            $state->set('step_b_resumed', true);
-            return new DurableEventB();
-        }
-
         $this->interrupt(
             new ApprovalRequest(
                 'durable interrupt at step B',
@@ -28,6 +23,7 @@ class DurableInterruptNodeB extends CountableNode
             )
         );
 
+        $state->set('step_b_resumed', true);
         $state->set('step_b_post_interrupt', true);
         return new DurableEventB();
     }

@@ -8,6 +8,7 @@ use Closure;
 use NeuronAI\Agent\Agent;
 use NeuronAI\Agent\AgentState;
 use NeuronAI\Agent\Events\AgentStartEvent;
+use NeuronAI\Chat\History\FileMessageStore;
 use NeuronAI\Chat\History\InMemoryMessageStore;
 use NeuronAI\Chat\Messages\AssistantMessage;
 use NeuronAI\Chat\Messages\ToolCallMessage;
@@ -25,25 +26,35 @@ use NeuronAI\Workflow\Executor\ExecutionRequest;
 use NeuronAI\Workflow\Persistence\InMemoryPersistence;
 use NeuronAI\Workflow\Persistence\PhpSerializer;
 use NeuronAI\Workflow\RefusalReason;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 use RuntimeException;
 use Spatie\Fork\Fork;
 use Throwable;
 
+use function array_diff;
 use function array_key_last;
 use function class_exists;
+use function copy;
 use function count;
-use function extension_loaded;
+use function escapeshellarg;
 use function file_get_contents;
 use function file_put_contents;
+use function function_exists;
+use function mkdir;
+use function rmdir;
+use function scandir;
+use function shell_exec;
 use function str_ends_with;
 use function strlen;
 use function sys_get_temp_dir;
 use function tempnam;
 use function time;
+use function uniqid;
 use function unlink;
 
 use const FILE_APPEND;
+use const PHP_BINARY;
 
 /**
  * A worker killed while a tool runs leaves no result, and a tool that throws
@@ -231,7 +242,7 @@ class ToolAtMostOnceTest extends TestCase
         $provider = new FakeAIProvider($this->toolCalls('call_1', 'call_2'), new AssistantMessage('Done'));
 
         try {
-            $this->persistence->killAt('::parallel.tools');
+            $this->persistence->killAt('::tool.call_1.0');
             $this->killed(fn (): mixed => $this->agent($provider, $tool)->parallelToolCalls(true)->chat(new UserMessage('Take it twice')));
             $this->assertSame(2, strlen((string) file_get_contents($runs)));
 
@@ -276,6 +287,80 @@ class ToolAtMostOnceTest extends TestCase
             $this->assertSame([self::INTERRUPTED, 'found'], $this->resultsTheModelRead($provider));
         } finally {
             unlink($runs);
+        }
+    }
+
+    /**
+     * PHP-FPM on Debian and Ubuntu disables the pcntl functions: a turn that
+     * failed in a web request may be recovered by a worker that forks, or the
+     * reverse.
+     *
+     * @return array<string, array{bool}>
+     */
+    public static function forkingAtFailure(): array
+    {
+        return [
+            'failed forked, recovered where forking is disabled' => [true],
+            'failed sequentially, recovered where forking works' => [false],
+        ];
+    }
+
+    #[DataProvider('forkingAtFailure')]
+    public function test_a_turn_recovered_where_forking_differs_does_not_run_a_started_call_again(bool $forking): void
+    {
+        $this->requireForking();
+        $directory = $this->temporaryDirectory();
+
+        try {
+            $this->assertStringContainsString('Connection timed out', $this->turnInProcess('chat', $directory, $forking));
+            $this->assertSame('Done', $this->turnInProcess('recover', $directory, !$forking));
+
+            $this->assertSame(1, strlen((string) file_get_contents($directory . '/runs')), 'The debit that threw never runs again');
+            $this->assertSame([self::INTERRUPTED, 'found'], $this->resultsInHistory($directory));
+        } finally {
+            $this->removeDirectory($directory);
+        }
+    }
+
+    /**
+     * Records real releases left: 4.1.18 after the debit threw in a forked
+     * batch, 4.1.34 after its process died between the batch's start mark and
+     * its record. Both recorded the batch whole, under one memo.
+     *
+     * @return array<string, array{string, bool, list<string>}>
+     */
+    public static function batchesRecordedWhole(): array
+    {
+        return [
+            '4.1.18, the debit threw, recovered forking' => ['parallel-batch-threw-4.1.18', true, [self::INTERRUPTED, 'found']],
+            '4.1.18, the debit threw, recovered where forking is disabled' => ['parallel-batch-threw-4.1.18', false, [self::INTERRUPTED, 'found']],
+            '4.1.34, the batch was killed, recovered forking' => ['parallel-batch-killed-4.1.34', true, [self::INTERRUPTED, self::INTERRUPTED]],
+            '4.1.34, the batch was killed, recovered where forking is disabled' => ['parallel-batch-killed-4.1.34', false, [self::INTERRUPTED, self::INTERRUPTED]],
+        ];
+    }
+
+    /**
+     * @param list<string> $results
+     */
+    #[DataProvider('batchesRecordedWhole')]
+    public function test_a_batch_an_earlier_release_recorded_whole_settles_from_its_record(string $fixture, bool $forking, array $results): void
+    {
+        if ($forking) {
+            $this->requireForking();
+        }
+        $directory = $this->temporaryDirectory();
+
+        try {
+            foreach (['thread.store', 'neuron_thread.chat'] as $file) {
+                copy(__DIR__ . "/fixtures/{$fixture}/{$file}", "{$directory}/{$file}");
+            }
+
+            $this->assertSame('Done', $this->turnInProcess('recover', $directory, $forking));
+
+            $this->assertFileDoesNotExist($directory . '/runs', 'No call of the recorded batch runs again');
+            $this->assertSame($results, $this->resultsInHistory($directory));
+        } finally {
+            $this->removeDirectory($directory);
         }
     }
 
@@ -362,10 +447,88 @@ class ToolAtMostOnceTest extends TestCase
         }
     }
 
+    /**
+     * Runs the turn that debits and looks up in a PHP process of its own, on
+     * stores in $directory, as a web request or a worker would: 'chat' starts
+     * it, 'recover' continues the run it left. Returns the answer, or the
+     * message of the exception that ended the run.
+     */
+    protected function turnInProcess(string $step, string $directory, bool $forking): string
+    {
+        $script = <<<'PHP'
+            require $argv[1];
+            [$directory, $step] = [$argv[2], $argv[3]];
+            $debit = (new NeuronAI\Tests\Agent\Stub\ClosureDependencyTool(static function () use ($directory): string {
+                file_put_contents($directory . '/runs', '.', FILE_APPEND);
+
+                throw new RuntimeException('Connection timed out');
+            }))->setName('debit');
+            $lookup = new NeuronAI\Tests\Agent\Stub\ClosureDependencyTool(static fn (): string => 'found');
+            $responses = $step === 'chat'
+                ? [new NeuronAI\Chat\Messages\ToolCallMessage(null, [
+                    NeuronAI\Tools\ToolCall::make('debit', 'call_1'),
+                    NeuronAI\Tools\ToolCall::make('count_users', 'call_2'),
+                ])]
+                : [new NeuronAI\Chat\Messages\AssistantMessage('Done')];
+            $agent = NeuronAI\Agent\Agent::make(workflowId: 'thread')
+                ->setPersistence(new NeuronAI\Workflow\Persistence\FilePersistence($directory))
+                ->setMessageStore(new NeuronAI\Chat\History\FileMessageStore($directory))
+                ->setAiProvider(new NeuronAI\Testing\FakeAIProvider(...$responses))
+                ->addTool([$debit, $lookup])
+                ->parallelToolCalls(true);
+            try {
+                $state = $step === 'chat'
+                    ? $agent->chat(new NeuronAI\Chat\Messages\UserMessage('Take it out and look it up'))
+                    : $agent->run(NeuronAI\Workflow\Executor\ExecutionRequest::resume());
+                echo $state->getMessage()?->getContent();
+            } catch (Throwable $e) {
+                echo $e->getMessage();
+            }
+            PHP;
+
+        return (string) shell_exec(
+            escapeshellarg(PHP_BINARY) . ($forking ? '' : ' -d disable_functions=pcntl_fork')
+            . ' -r ' . escapeshellarg($script)
+            . ' ' . escapeshellarg(__DIR__ . '/../../vendor/autoload.php')
+            . ' ' . escapeshellarg($directory) . ' ' . escapeshellarg($step) . ' 2>&1'
+        );
+    }
+
+    /**
+     * @return list<string> The results of the thread's last tool round, as its history holds them.
+     */
+    protected function resultsInHistory(string $directory): array
+    {
+        $results = [];
+        foreach ((new FileMessageStore($directory))->loadActive('thread') as $message) {
+            if ($message instanceof ToolResultMessage) {
+                $results = $this->resultsOf($message);
+            }
+        }
+
+        return $results;
+    }
+
+    protected function temporaryDirectory(): string
+    {
+        $directory = sys_get_temp_dir() . '/neuron_turn_' . uniqid();
+        mkdir($directory);
+
+        return $directory;
+    }
+
+    protected function removeDirectory(string $directory): void
+    {
+        foreach (array_diff((array) scandir($directory), ['.', '..']) as $file) {
+            unlink("{$directory}/{$file}");
+        }
+        rmdir($directory);
+    }
+
     protected function requireForking(): void
     {
-        if (!extension_loaded('pcntl') || !extension_loaded('posix') || !class_exists(Fork::class)) {
-            $this->markTestSkipped('Parallel tool calls need pcntl, posix and spatie/fork.');
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill') || !class_exists(Fork::class)) {
+            $this->markTestSkipped('Parallel tool calls need pcntl_fork, posix_kill and spatie/fork.');
         }
     }
 
@@ -403,8 +566,16 @@ class ToolAtMostOnceTest extends TestCase
         $last = $messages[count($messages) - 1];
         $this->assertInstanceOf(ToolResultMessage::class, $last);
 
+        return $this->resultsOf($last);
+    }
+
+    /**
+     * @return list<string>
+     */
+    protected function resultsOf(ToolResultMessage $message): array
+    {
         $results = [];
-        foreach ($last->getToolCalls() as $call) {
+        foreach ($message->getToolCalls() as $call) {
             $result = $call->getResult();
             $results[] = $result instanceof ToolOutput ? $result->getText() : $result;
         }

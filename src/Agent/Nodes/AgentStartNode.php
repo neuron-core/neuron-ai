@@ -10,7 +10,10 @@ use NeuronAI\Agent\ClosesOpenTurn;
 use NeuronAI\Agent\InferenceRequest;
 use NeuronAI\Agent\Events\AgentStartEvent;
 use NeuronAI\Agent\Events\AIInferenceEvent;
+use NeuronAI\Chat\Messages\AssistantMessage;
 use NeuronAI\Chat\Messages\Message;
+use NeuronAI\Providers\ProviderResponse;
+use NeuronAI\Workflow\Events\StopEvent;
 use NeuronAI\Workflow\Node;
 
 /**
@@ -23,7 +26,12 @@ class AgentStartNode extends Node
 {
     use ClosesOpenTurn;
 
-    public function __invoke(AgentStartEvent $event, AgentState $state, AgentResources $resources): AIInferenceEvent
+    /**
+     * A run that brings no message to an answered thread has no turn to start,
+     * and the history would refuse a second answer to the last one. It ends
+     * here with the thread's last answer, before any model call or output node.
+     */
+    public function __invoke(AgentStartEvent $event, AgentState $state, AgentResources $resources): AIInferenceEvent|StopEvent
     {
         $state->resetToolRuns();
 
@@ -35,6 +43,13 @@ class AgentStartNode extends Node
             options: $event->options,
             context: $resources->context,
         );
+
+        $answer = $this->lastAnswer($resources->history);
+        if ($state->request->messages === [] && $answer instanceof AssistantMessage) {
+            $state->setResponse(new ProviderResponse($answer));
+
+            return new StopEvent();
+        }
 
         return AIInferenceEvent::fromRequest($state->request);
     }

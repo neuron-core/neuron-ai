@@ -131,7 +131,7 @@ If branches run concurrently (3.x `AsyncExecutor`, `AsyncBranchRunner` after gui
 
 ### Case 3: A `Node` subclass overrides `setWorkflowContext()`
 
-Move the logic that read `$currentState` or `$currentEvent` into `__invoke()`, which receives both, then delete the override if nothing else is left in it. Where the override checked `$resumeRequest !== null`, call `$this->isResuming()` at the start of `__invoke()`. Guide 15 already turned the resume answer into what `interrupt()` returns.
+Move the logic that read `$currentState` or `$currentEvent` into `__invoke()`, which receives both, then delete the override if nothing else is left in it. Where the override checked `$resumeRequest !== null`, call `$this->isResuming()` at the start of `__invoke()`, but not to skip the wait: guide 15 already turned the resume answer into what `interrupt()` returns, and a resumed node that finishes before reaching that wait throws `WorkflowException`.
 
 Before (3.x):
 ```php

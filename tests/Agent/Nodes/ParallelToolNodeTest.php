@@ -36,7 +36,7 @@ use Throwable;
 use function array_map;
 use function class_exists;
 use function end;
-use function extension_loaded;
+use function function_exists;
 use function iterator_to_array;
 
 class ParallelToolNodeTest extends TestCase
@@ -179,8 +179,8 @@ class ParallelToolNodeTest extends TestCase
      */
     protected function runParallel(array $calls, array $registry, ?callable $errorHandler = null): AgentState
     {
-        if (!extension_loaded('pcntl') || !extension_loaded('posix') || !class_exists(Fork::class)) {
-            $this->markTestSkipped('Concurrent tool execution requires pcntl, posix and spatie/fork.');
+        if (!function_exists('pcntl_fork') || !function_exists('posix_kill') || !class_exists(Fork::class)) {
+            $this->markTestSkipped('Concurrent tool execution requires pcntl_fork, posix_kill and spatie/fork.');
         }
 
         $state = new AgentState();

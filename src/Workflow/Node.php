@@ -65,7 +65,53 @@ abstract class Node implements NodeInterface
     {
         // A node that declares two parameters ignores the resources.
         /** @phpstan-ignore method.notFound */
-        return $this->__invoke($event, $state, $resources);
+        $result = $this->__invoke($event, $state, $resources);
+
+        if ($result instanceof Generator) {
+            return $this->untilFinished($result);
+        }
+
+        $this->assertAnswerTaken('returned');
+
+        return $result;
+    }
+
+    /**
+     * @param Generator<mixed, mixed, mixed, mixed> $execution
+     * @return Generator<mixed, mixed, mixed, mixed>
+     * @throws WorkflowException
+     */
+    protected function untilFinished(Generator $execution): Generator
+    {
+        $result = yield from $execution;
+        $this->assertAnswerTaken('returned');
+
+        return $result;
+    }
+
+    /**
+     * A resumed node reaches the wait its answer is for before it records new
+     * work or finishes. One that does not took another path than the run that
+     * suspended (a deploy, or configuration it reads, changed in between), and
+     * going on would drop the answer: an explicit rejection lost, and the work
+     * it guarded done. An attempt that took the answer and then died recorded
+     * it, so its recovery may replay past the wait without reaching it.
+     *
+     * @throws WorkflowException
+     */
+    protected function assertAnswerTaken(string $action): void
+    {
+        if (
+            $this->isResuming()
+            && $this->answeredWait !== null
+            && $this->memoizer?->get(self::ANSWER_MEMO . $this->answeredWait) === null
+        ) {
+            throw new WorkflowException(
+                static::class . " {$action} before reaching the wait its answer is for, so the answer would be lost: "
+                . 'a resumed node must reach that wait again. Restore what led the node to it, such as configuration '
+                . 'it reads, and recover the run with run(ExecutionRequest::resume()), or discard it with abandon().'
+            );
+        }
     }
 
     public function setWorkflowContext(NodeContext $context): void
@@ -126,7 +172,12 @@ abstract class Node implements NodeInterface
         $this->waitScope[] = $name;
         $this->waitsInScope = 0;
         try {
-            return $this->memoizer->memo($name, $operation);
+            return $this->memoizer->memo($name, function () use ($name, $operation): mixed {
+                $value = $operation();
+                $this->assertAnswerTaken("recorded '{$name}'");
+
+                return $value;
+            });
         } finally {
             [$this->waitScope, $this->waitsInScope] = [$scope, $waits];
         }

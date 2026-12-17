@@ -223,6 +223,21 @@ class ToolApprovalSecurityTest extends TestCase
         $this->assertSame([UserMessage::class, ToolCallMessage::class, ToolResultMessage::class, AssistantMessage::class], $this->historyClasses());
     }
 
+    public function test_a_rejection_holds_when_the_approval_policy_changes_while_the_approval_is_open(): void
+    {
+        $this->suspendOn(new ToolCall('lookup', 'call_1', ['query' => 'PHP']));
+
+        // The user turns on "always allow" for this tool while its approval waits.
+        $state = $this->agent([new CountingTool()])->submitApprovalDecisions(['call_1' => ['reject', 'Use the cached report']])->run();
+
+        $this->assertSame('Done', $state->getMessage()?->getContent());
+        $this->assertSame(0, CountingTool::$executions);
+        $sent = $this->provider->getRecorded()[1]->messages;
+        $result = end($sent);
+        $this->assertInstanceOf(ToolResultMessage::class, $result);
+        $this->assertStringStartsWith('TOOL NOT EXECUTED. The user rejected this action. User instruction: Use the cached report.', (string) $result->getToolCalls()[0]->getResult());
+    }
+
     /**
      * @return string[]
      */

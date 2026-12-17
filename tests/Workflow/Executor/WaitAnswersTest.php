@@ -191,4 +191,71 @@ class WaitAnswersTest extends TestCase
 
         $this->workflow($node)->run(ExecutionRequest::resume(['paid' => 10]));
     }
+
+    public function test_a_node_finishing_before_the_answered_wait_fails_and_keeps_the_answer(): void
+    {
+        $config = (object) ['reviewRequired' => true];
+        $node = new class ($config) extends Node {
+            public function __construct(protected stdClass $config)
+            {
+            }
+
+            public function __invoke(StartEvent $event, WorkflowState $state): StopEvent
+            {
+                $review = $this->config->reviewRequired ? $this->awaitEvent('review') : null;
+                $state->set('publish', $review['publish'] ?? true);
+
+                return new StopEvent();
+            }
+        };
+        $this->workflow($node)->run();
+        // A deploy turns the review off while the run waits for it.
+        $config->reviewRequired = false;
+
+        try {
+            $this->workflow($node)->run(ExecutionRequest::resume(['publish' => false]));
+            $this->fail('The node must not finish without the answer it was resumed with.');
+        } catch (WorkflowException $e) {
+            $this->assertStringContainsString('returned before reaching the wait its answer is for', $e->getMessage());
+        }
+
+        $config->reviewRequired = true;
+        $state = $this->workflow($node)->run(ExecutionRequest::resume());
+
+        $this->assertFalse($state->get('publish'));
+    }
+
+    public function test_a_node_recording_new_work_before_the_answered_wait_fails_without_recording_it(): void
+    {
+        $config = (object) ['reviewRequired' => true, 'drafts' => 0];
+        $node = new class ($config) extends Node {
+            public function __construct(protected stdClass $config)
+            {
+            }
+
+            public function __invoke(StartEvent $event, WorkflowState $state): StopEvent
+            {
+                $review = $this->config->reviewRequired ? $this->awaitEvent('review') : null;
+                $state->set('draft', $this->memoize('draft', fn (): int => ++$this->config->drafts));
+                $state->set('publish', $review['publish'] ?? true);
+
+                return new StopEvent();
+            }
+        };
+        $this->workflow($node)->run();
+        $config->reviewRequired = false;
+
+        try {
+            $this->workflow($node)->run(ExecutionRequest::resume(['publish' => false]));
+            $this->fail('The node must not record work without the answer it was resumed with.');
+        } catch (WorkflowException $e) {
+            $this->assertStringContainsString("recorded 'draft' before reaching the wait its answer is for", $e->getMessage());
+        }
+
+        $config->reviewRequired = true;
+        $state = $this->workflow($node)->run(ExecutionRequest::resume());
+
+        $this->assertFalse($state->get('publish'));
+        $this->assertSame(2, $state->get('draft'), 'The refused pass left no draft for the recovery to replay');
+    }
 }

@@ -77,6 +77,27 @@ class WaitForEventRequestTest extends TestCase
         $this->addToAssertionCount(2);
     }
 
+    public function test_an_answer_after_the_deadline_is_refused(): void
+    {
+        $deadline = new DateTimeImmutable('@' . (time() - 60));
+        $request = (new WaitForEventRequest('order.paid', $deadline))->withId(3);
+
+        $this->expectException(WorkflowException::class);
+        $this->expectExceptionMessage('Answer for interrupt 3 arrived after its deadline ' . $deadline->format(DATE_ATOM) . '.');
+
+        $request->validate(ResumeInput::event($request, ['paid' => true]));
+    }
+
+    public function test_at_the_deadline_the_expiry_is_accepted_and_the_answer_is_late(): void
+    {
+        $request = (new WaitForEventRequest('order.paid', new DateTimeImmutable('@' . time())))->withId(1);
+
+        $request->validate(ResumeInput::expired($request));
+
+        $this->expectException(WorkflowException::class);
+        $request->validate(ResumeInput::event($request, ['paid' => true]));
+    }
+
     public function test_a_due_deadline_accepts_its_expiry(): void
     {
         $request = (new WaitForEventRequest('order.paid', new DateTimeImmutable('@' . time())))->withId(1);

@@ -19,7 +19,7 @@ class MemoizingWaitNode extends Node
 
     public function __invoke(StartEvent $event, WorkflowState $state): StopEvent
     {
-        $payload = $this->awaitEvent('answer', new DateTimeImmutable('@1'));
+        $payload = $this->awaitEvent('answer', new DateTimeImmutable('+1 hour'));
         $state->set('memo', $this->memoize('answer', fn (): ?array => $payload));
 
         if ($this->fail) {

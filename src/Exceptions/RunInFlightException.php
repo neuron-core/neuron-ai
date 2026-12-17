@@ -18,7 +18,8 @@ use function time;
 /**
  * A new run was refused because the workflow ID is held by a generation that
  * is not dead: a live pause, an executing attempt, an unacknowledged outcome,
- * or a generation another process claimed during the sweep. The fields are
+ * or a generation another process claimed during the sweep. A recovering start
+ * is also refused by a failed run that another start event began. The fields are
  * that generation's portable identity; the message names the verb that
  * settles it. A reserved start, such as a queue job reusing its delivery ID,
  * carries the run ID it reserved, so the message can tell a redelivery of
@@ -44,6 +45,7 @@ class RunInFlightException extends WorkflowRefusedException
     protected function describeGeneration(): string
     {
         $run = "run '{$this->runId}' (attempt {$this->executionAttempt})";
+        $fence = "'{$this->runId}', {$this->executionAttempt}";
 
         if ($this->reservedRunId === $this->runId) {
             return "{$run} is the one this reserved start ignited before. " . $this->reachOwnRun();
@@ -60,8 +62,10 @@ class RunInFlightException extends WorkflowRefusedException
             WorkflowStatus::Completed => "{$run} completed and its outcome is retained. "
                 . "Call acknowledge('{$this->runId}') to release the workflow ID.",
             WorkflowStatus::Running => $this->describeRunning($run),
-            WorkflowStatus::Failed => "{$run} failed, but a concurrent process changed it while it was "
-                . 'being superseded. Retry the ignition.',
+            WorkflowStatus::Failed => "{$run} failed and still holds it: a recovering start continues a failed run only "
+                . "when the same start event began it. Continue it with run(ExecutionRequest::resume(null, {$fence})), "
+                . "or discard it with abandon({$fence}) and start again. If a concurrent process changed it while this "
+                . 'start was superseding it, retry the start.',
         };
     }
 
@@ -118,9 +122,13 @@ class RunInFlightException extends WorkflowRefusedException
     protected function describeRunning(string $run): string
     {
         if ($this->leaseExpiresAt === null) {
+            $fence = "'{$this->runId}', {$this->executionAttempt}";
+
             return "{$run} is marked running with no lease, so a crashed process cannot be told apart "
-                . 'from a live one. If it died, run(ExecutionRequest::resume()) takes the run over; setLeaseTimeout() lets a '
-                . 'later ignition supersede dead runs automatically.';
+                . "from a live one. If its process is gone, run(ExecutionRequest::resume(null, {$fence})) continues "
+                . "it from where it stopped, or abandon({$fence}) discards it. Doing either while the process still "
+                . 'runs makes its work run twice or get thrown away. To let future runs recover on their own, set a '
+                . 'lease with setLeaseTimeout() before starting them.';
         }
 
         if ($this->leaseExpiresAt > time()) {

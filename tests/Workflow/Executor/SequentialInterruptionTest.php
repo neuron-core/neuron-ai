@@ -18,9 +18,11 @@ use NeuronAI\Workflow\Events\Event;
 use NeuronAI\Workflow\Interrupt\WaitForEventRequest;
 use NeuronAI\Exceptions\PersistenceException;
 use NeuronAI\Exceptions\WorkflowException;
-use NeuronAI\Tests\Workflow\Executor\Stub\ConcurrentWaitNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\DocumentParallelEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\SecondTextProcessEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\SecondTextWaitNode;
 use NeuronAI\Tests\Workflow\Executor\Stub\TextProcessEvent;
+use NeuronAI\Tests\Workflow\Executor\Stub\TextWaitNode;
 use NeuronAI\Workflow\Events\StartEvent;
 use NeuronAI\Workflow\Events\StopEvent;
 use NeuronAI\Workflow\Executor\AsyncBranchRunner;
@@ -49,7 +51,7 @@ class SequentialInterruptionTest extends TestCase
         $fork = new class () extends Node {
             public function __invoke(StartEvent $event, WorkflowState $state): DocumentParallelEvent
             {
-                return new DocumentParallelEvent(['b' => new TextProcessEvent(), 'a' => new TextProcessEvent()]);
+                return new DocumentParallelEvent(['b' => new SecondTextProcessEvent(), 'a' => new TextProcessEvent()]);
             }
         };
         $join = new class () extends Node {
@@ -60,7 +62,8 @@ class SequentialInterruptionTest extends TestCase
             }
         };
         return Workflow::make('sequential-interruptions')->setPersistence($persistence)
-            ->setBranchRunner(new AsyncBranchRunner())->addNodes([$fork, new ConcurrentWaitNode($trace, $repeat, $expiresAt), $join]);
+            ->setBranchRunner(new AsyncBranchRunner())
+            ->addNodes([$fork, new TextWaitNode($trace, $repeat, $expiresAt), new SecondTextWaitNode($trace, $repeat, $expiresAt), $join]);
     }
 
     protected function request(WorkflowState $state): WaitForEventRequest

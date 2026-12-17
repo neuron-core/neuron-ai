@@ -8,8 +8,11 @@ use NeuronAI\Workflow\Executor\ActiveInterrupt;
 use NeuronAI\Workflow\Executor\WorkflowControl;
 use NeuronAI\Workflow\Interrupt\ResumeInput;
 use NeuronAI\Workflow\Interrupt\WaitForEventRequest;
+use NeuronAI\Workflow\Persistence\PhpSerializer;
 use NeuronAI\Workflow\WorkflowStatus;
 use PHPUnit\Framework\TestCase;
+
+use function preg_replace;
 
 /**
  * Control is the fence of every mutation: each transition must change only
@@ -142,6 +145,22 @@ class WorkflowControlTest extends TestCase
             $this->assertSame(['step-b'], $settled->pendingSteps);
             $this->assertSame(1, $settled->executionAttempt);
         }
+    }
+
+    public function test_a_record_carrying_a_field_this_release_does_not_know_still_moves_the_run(): void
+    {
+        $serializer = new PhpSerializer();
+        $written = $serializer->serialize(new WorkflowControl('run-1', WorkflowStatus::Suspended, executionAttempt: 4));
+        // What a later release writes when it adds a field, read back after a rollback to this one.
+        $later = preg_replace('/:7:\{/', ':8:{s:10:"generation";i:7;', $written, 1);
+
+        $control = $serializer->unserialize((string) $later);
+        $claimed = $control->claim(1000);
+
+        $this->assertSame('run-1', $claimed->runId);
+        $this->assertSame(5, $claimed->executionAttempt);
+        $this->assertSame(WorkflowStatus::Running, $claimed->status);
+        $this->assertSame($written, $serializer->serialize($control));
     }
 
     public function test_completion_clears_the_lease_and_every_interruption(): void
