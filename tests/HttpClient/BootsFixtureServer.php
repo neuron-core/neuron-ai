@@ -34,21 +34,25 @@ trait BootsFixtureServer
     {
         $port = static::freePort();
         static::$baseUri = "http://127.0.0.1:{$port}";
+        static::$serverProcess = static::startServer(static::serverCommand($port), $port, static::serverEnvironment());
+    }
 
-        $process = proc_open(
-            static::serverCommand($port),
-            [2 => ['pipe', 'w']],
-            $pipes,
-            null,
-            static::serverEnvironment(),
-        );
+    /**
+     * @param list<string> $command
+     * @param array<string, string> $environment
+     * @return resource
+     */
+    protected static function startServer(array $command, int $port, array $environment)
+    {
+        $process = proc_open($command, [2 => ['pipe', 'w']], $pipes, null, $environment);
 
         if (!is_resource($process)) {
             self::fail('Failed to start the fixture server');
         }
 
-        static::$serverProcess = $process;
         static::waitForServer($port);
+
+        return $process;
     }
 
     /**
