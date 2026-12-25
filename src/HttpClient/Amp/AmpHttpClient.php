@@ -5,6 +5,7 @@ declare(strict_types=1);
 namespace NeuronAI\HttpClient\Amp;
 
 use Amp\ByteStream\ReadableResourceStream;
+use Amp\Cancellation;
 use Amp\Http\Client\BufferedContent;
 use Amp\Http\Client\Form;
 use Amp\Http\Client\HttpClient;
@@ -55,10 +56,13 @@ class AmpHttpClient implements HttpClientInterface
 
     /**
      * @param array<string, string> $customHeaders
+     * @param Cancellation|null $cancellation Shared by all requests and response streams on this client.
+     *     Use a separate client for each independently cancellable operation.
      */
     public function __construct(
         protected array $customHeaders = [],
         protected float $timeout = 120.0,
+        protected readonly ?Cancellation $cancellation = null,
     ) {
     }
 
@@ -122,7 +126,7 @@ class AmpHttpClient implements HttpClientInterface
         $ampRequest->setTransferTimeout($request->timeout ?? $this->timeout);
         $ampRequest->setInactivityTimeout($request->timeout ?? $this->timeout);
 
-        return $client->request($ampRequest);
+        return $client->request($ampRequest, $this->cancellation);
     }
 
     public function stream(HttpRequest $request): StreamInterface
@@ -135,7 +139,7 @@ class AmpHttpClient implements HttpClientInterface
                 throw HttpException::statusError($request, $this->buffer($response));
             }
 
-            return new AmpStream($response->getBody(), $request);
+            return new AmpStream($response->getBody(), $request, $this->cancellation);
         } catch (HttpException $e) {
             throw $e;
         } catch (Throwable $e) {
@@ -191,6 +195,8 @@ class AmpHttpClient implements HttpClientInterface
      */
     protected function execute(HttpRequest $request): Response
     {
+        $this->cancellation?->throwIfRequested();
+
         // Check if this is a multipart request
         if ($request->isMultipart()) {
             return $this->executeMultipart($request);
@@ -224,14 +230,14 @@ class AmpHttpClient implements HttpClientInterface
         }
 
         // Execute request and get streaming body
-        return $client->request($ampRequest);
+        return $client->request($ampRequest, $this->cancellation);
     }
 
     protected function buffer(Response $response): HttpResponse
     {
         return new HttpResponse(
             statusCode: $response->getStatus(),
-            body: $response->getBody()->buffer(),
+            body: $response->getBody()->buffer($this->cancellation),
             headers: $response->getHeaders(),
         );
     }

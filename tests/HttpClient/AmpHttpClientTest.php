@@ -4,21 +4,92 @@ declare(strict_types=1);
 
 namespace NeuronAI\Tests\HttpClient;
 
+use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use NeuronAI\Exceptions\HttpException;
 use NeuronAI\HttpClient\Amp\AmpHttpClient;
 use NeuronAI\HttpClient\HttpMethod;
 use NeuronAI\HttpClient\HttpRequest;
 use PHPUnit\Framework\TestCase;
+use Revolt\EventLoop;
 
+use function Amp\async;
 use function fclose;
 use function fopen;
 use function fwrite;
+use function is_resource;
 use function rewind;
 use function trim;
 
 class AmpHttpClientTest extends TestCase
 {
     use BootsFixtureServer;
+
+    public function test_an_already_cancelled_request_throws_with_the_original_cause(): void
+    {
+        $source = new DeferredCancellation();
+        $source->cancel();
+        $client = new AmpHttpClient(cancellation: $source->getCancellation());
+
+        try {
+            $client->request(HttpRequest::get(static::$baseUri . '/json'));
+            $this->fail('Expected the request to be cancelled');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious());
+        }
+    }
+
+    public function test_cancelling_a_stream_before_headers_leaves_another_request_running(): void
+    {
+        $source = new DeferredCancellation();
+        $client = new AmpHttpClient(cancellation: $source->getCancellation());
+        $other = async(static fn () => (new AmpHttpClient())->request(HttpRequest::get(static::$baseUri . '/delay')));
+        EventLoop::delay(0.05, static fn () => $source->cancel());
+
+        try {
+            $client->stream(HttpRequest::get(static::$baseUri . '/slow'));
+            $this->fail('Expected cancellation before the server sent headers');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious());
+        }
+
+        $this->assertSame('done', $other->await()->body);
+    }
+
+    public function test_cancellation_interrupts_buffering_a_response_body(): void
+    {
+        $source = new DeferredCancellation();
+        $client = new AmpHttpClient(cancellation: $source->getCancellation());
+        EventLoop::delay(0.05, static fn () => $source->cancel());
+
+        try {
+            $client->request(HttpRequest::get(static::$baseUri . '/sse'));
+            $this->fail('Expected cancellation while buffering the response');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious());
+        }
+    }
+
+    public function test_cancellation_reaches_multipart_requests_before_headers(): void
+    {
+        $source = new DeferredCancellation();
+        $client = new AmpHttpClient(cancellation: $source->getCancellation());
+        $file = fopen('php://temp', 'w+');
+        fwrite($file, 'audio bytes');
+        rewind($file);
+        EventLoop::delay(0.05, static fn () => $source->cancel());
+
+        try {
+            $client->stream(HttpRequest::post(static::$baseUri . '/slow', ['file' => $file]));
+            $this->fail('Expected the upload to be cancelled');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious(), $exception->getMessage());
+        } finally {
+            if (is_resource($file)) {
+                fclose($file);
+            }
+        }
+    }
 
     public function test_array_body_is_sent_as_json(): void
     {
@@ -154,6 +225,25 @@ class AmpHttpClientTest extends TestCase
         $stream->close();
 
         $this->assertSame(['data: chunk0', 'data: chunk1', 'data: chunk2'], $lines);
+    }
+
+    public function test_cancellation_interrupts_a_pending_read_between_events(): void
+    {
+        $source = new DeferredCancellation();
+        $client = new AmpHttpClient(cancellation: $source->getCancellation());
+        $stream = $client->stream(HttpRequest::get(static::$baseUri . '/sse'));
+
+        try {
+            $this->assertSame("data: chunk0\n", $stream->readLine());
+            $this->assertSame("\n", $stream->readLine());
+            EventLoop::defer(static fn () => $source->cancel());
+            $stream->readLine();
+            $this->fail('Expected cancellation before the next event');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious());
+        } finally {
+            $stream->close();
+        }
     }
 
     public function test_sends_neuron_user_agent_by_default(): void

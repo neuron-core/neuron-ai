@@ -6,6 +6,8 @@ namespace NeuronAI\HttpClient\Amp;
 
 use Amp\ByteStream\ReadableStream;
 use Amp\ByteStream\StreamException;
+use Amp\Cancellation;
+use Amp\CancelledException;
 use NeuronAI\Exceptions\HttpException;
 use NeuronAI\HttpClient\HttpRequest;
 use NeuronAI\HttpClient\StreamInterface;
@@ -28,6 +30,7 @@ class AmpStream implements StreamInterface
     public function __construct(
         private readonly ReadableStream $stream,
         protected readonly HttpRequest $request,
+        protected readonly ?Cancellation $cancellation = null,
     ) {
     }
 
@@ -38,6 +41,8 @@ class AmpStream implements StreamInterface
 
     public function read(int $length): string
     {
+        $this->throwIfCancelled();
+
         // If we have buffered data, return from buffer first
         if ($this->buffer !== '') {
             $result = substr($this->buffer, 0, $length);
@@ -70,6 +75,8 @@ class AmpStream implements StreamInterface
 
     public function readLine(): string
     {
+        $this->throwIfCancelled();
+
         while (true) {
             $pos = strpos($this->buffer, "\n");
 
@@ -106,6 +113,23 @@ class AmpStream implements StreamInterface
     }
 
     /**
+     * A buffered event can be returned without another cancellable read.
+     */
+    protected function throwIfCancelled(): void
+    {
+        if ($this->eof()) {
+            return;
+        }
+
+        try {
+            $this->cancellation?->throwIfRequested();
+        } catch (CancelledException $e) {
+            $this->close();
+            throw HttpException::networkError($this->request, $e->getMessage(), $e);
+        }
+    }
+
+    /**
      * A connection dropped mid-response must not pass for the end of the body.
      *
      * @throws HttpException
@@ -113,8 +137,13 @@ class AmpStream implements StreamInterface
     protected function pull(): ?string
     {
         try {
-            return $this->stream->read();
-        } catch (StreamException $e) {
+            $chunk = $this->stream->read($this->cancellation);
+            $this->cancellation?->throwIfRequested();
+            return $chunk;
+        } catch (StreamException|CancelledException $e) {
+            if ($e instanceof CancelledException) {
+                $this->close();
+            }
             throw HttpException::networkError($this->request, $e->getMessage(), $e);
         }
     }
