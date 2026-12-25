@@ -6,6 +6,8 @@ namespace NeuronAI\Tests\HttpClient;
 
 use Amp\ByteStream\ReadableIterableStream;
 use Amp\ByteStream\StreamException;
+use Amp\CancelledException;
+use Amp\DeferredCancellation;
 use Closure;
 use Generator;
 use NeuronAI\Exceptions\HttpException;
@@ -97,6 +99,28 @@ class AmpStreamTest extends TestCase
     {
         yield 'read' => [static fn (StreamInterface $stream): string => $stream->read(8192)];
         yield 'readLine' => [static fn (StreamInterface $stream): string => $stream->readLine()];
+    }
+
+    /**
+     * @param Closure(StreamInterface): string $read
+     */
+    #[DataProvider('readers')]
+    public function test_cancellation_discards_buffered_data(Closure $read): void
+    {
+        $source = new DeferredCancellation();
+        $body = new ReadableIterableStream(["first\nsecond\n"]);
+        $stream = new AmpStream($body, HttpRequest::get('https://example.com/sse'), $source->getCancellation());
+        $this->assertSame("first\n", $stream->readLine());
+        $source->cancel();
+
+        try {
+            $read($stream);
+            $this->fail('Buffered data was returned after cancellation');
+        } catch (HttpException $exception) {
+            $this->assertInstanceOf(CancelledException::class, $exception->getPrevious());
+            $this->assertTrue($stream->eof());
+            $this->assertTrue($body->isClosed());
+        }
     }
 
     /**
