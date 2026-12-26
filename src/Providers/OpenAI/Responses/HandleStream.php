@@ -148,9 +148,12 @@ trait HandleStream
                     $this->streamState->addCachedInputTokens($usage['input_tokens_details']['cached_tokens'] ?? 0);
                     $this->streamState->addReasoningTokens($usage['output_tokens_details']['reasoning_tokens'] ?? 0);
 
-                    $message = $this->streamState->hasToolCalls()
-                        ? $this->createToolCallMessage($this->streamState->getToolCalls(), $this->streamState->getContentBlocks())
-                        : $this->createAssistantMessage($event['response']);
+                    if ($this->streamState->hasToolCalls()) {
+                        $message = $this->createToolCallMessage($this->streamState->getToolCalls(), $this->streamState->getContentBlocks());
+                        $this->attachResponseCitations($message, $event['response']['output'] ?? []);
+                    } else {
+                        $message = $this->createAssistantMessage($event['response']);
+                    }
                     $message->setId($this->streamState->messageId())->setUsage($this->streamState->getUsage());
 
                     if (isset($event['response']['status'])) {
