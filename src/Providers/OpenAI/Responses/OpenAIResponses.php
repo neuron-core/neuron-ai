@@ -182,7 +182,6 @@ class OpenAIResponses implements AIProviderInterface
     protected function createAssistantMessage(array $response): AssistantMessage
     {
         $blocks = [];
-        $citations = [];
         foreach ($response['output'] as $block) {
             // A message holds several parts; a refusal stays readable as text
             if ($block['type'] === 'message') {
@@ -191,7 +190,6 @@ class OpenAIResponses implements AIProviderInterface
                         $blocks[] = new TextContent($part['refusal'] ?? '');
                     } elseif (isset($part['text'])) {
                         $blocks[] = new TextContent($part['text']);
-                        $citations = array_merge($citations, $this->extractCitations($part['annotations'] ?? []));
                     }
                 }
             }
@@ -209,12 +207,31 @@ class OpenAIResponses implements AIProviderInterface
         }
 
         $message = new AssistantMessage($blocks);
+        $this->attachResponseCitations($message, $response['output']);
+
+        return $message;
+    }
+
+    /**
+     * @param array<int, array<string, mixed>> $output
+     */
+    protected function attachResponseCitations(AssistantMessage $message, array $output): void
+    {
+        $citations = [];
+        foreach ($output as $item) {
+            if ($item['type'] !== 'message') {
+                continue;
+            }
+            foreach ($item['content'] ?? [] as $part) {
+                if (($part['type'] ?? null) !== 'refusal' && isset($part['text'])) {
+                    $citations = array_merge($citations, $this->extractCitations($part['annotations'] ?? []));
+                }
+            }
+        }
 
         if ($citations !== []) {
             $message->addMetadata('citations', $citations);
         }
-
-        return $message;
     }
 
     /**

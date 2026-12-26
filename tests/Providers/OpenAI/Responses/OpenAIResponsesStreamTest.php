@@ -23,6 +23,7 @@ use NeuronAI\Tests\Support\ConsumesProviderStreams;
 use NeuronAI\Tests\Support\RecordsHttpRequests;
 use NeuronAI\Tests\Tools\Stub\ToolStub;
 use NeuronAI\Chat\Messages\Stream\Chunks\ImageChunk;
+use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
 
 use function array_filter;
@@ -100,6 +101,71 @@ class OpenAIResponsesStreamTest extends TestCase
         );
         $usage = $message->getUsage();
         $this->assertSame([7, 3, 2, 1], [$usage->inputTokens, $usage->outputTokens, $usage->cachedInputTokens, $usage->reasoningTokens]);
+    }
+
+    #[DataProvider('citationStreamCases')]
+    public function test_citations_are_kept_when_a_stream_returns_a_function_call(string $status, bool $withTool, bool $withCitations): void
+    {
+        $annotations = $withCitations ? [
+            ['type' => 'url_citation', 'url' => 'https://example.com/weather', 'title' => 'Weather', 'start_index' => 0, 'end_index' => 8],
+            ['type' => 'file_citation', 'file_id' => 'file_1', 'filename' => 'forecast.pdf', 'index' => 9],
+        ] : [];
+        $content = [['type' => 'output_text', 'text' => 'Forecast.', 'annotations' => $annotations]];
+        $output = [['type' => 'message', 'id' => 'msg_1', 'content' => $content]];
+        $events = [
+            ['type' => 'response.output_item.added', 'item' => ['type' => 'message', 'id' => 'msg_1', 'content' => []]],
+            ['type' => 'response.output_text.delta', 'item_id' => 'msg_1', 'delta' => 'Forecast.'],
+        ];
+        foreach ($annotations as $annotation) {
+            $events[] = ['type' => 'response.output_text.annotation.added', 'item_id' => 'msg_1', 'annotation' => $annotation];
+        }
+        if ($withTool) {
+            $events[] = self::functionCallAdded('fc_1', 'call_1', 'weather');
+            $events[] = ['type' => 'response.function_call_arguments.delta', 'item_id' => 'fc_1', 'delta' => '{"city":"Rome"}'];
+            $events[] = ['type' => 'response.function_call_arguments.done', 'item_id' => 'fc_1', 'arguments' => '{"city":"Rome"}'];
+            $output[] = ['type' => 'function_call', 'id' => 'fc_1', 'call_id' => 'call_1', 'name' => 'weather', 'arguments' => '{"city":"Rome"}'];
+        }
+
+        $events[] = ['type' => 'response.'.$status, 'response' => [
+            'status' => $status,
+            'output' => $output,
+            'usage' => ['input_tokens' => 7, 'output_tokens' => 3],
+        ]];
+
+        [$chunks, $message] = $this->consumeStream($this->provider(self::sseBody($events))->stream(new UserMessage('Weather?')));
+
+        $this->assertSame('Forecast.', $message->getContent());
+        $this->assertSame($chunks[0]->messageId, $message->getId());
+        $this->assertSame([7, 3], [$message->getUsage()->inputTokens, $message->getUsage()->outputTokens]);
+        if ($withTool) {
+            $this->assertInstanceOf(ToolCallMessage::class, $message);
+            $this->assertSame('call_1', $message->getToolCalls()[0]->getCallId());
+            $this->assertSame(['city' => 'Rome'], $message->getToolCalls()[0]->getInputs());
+        }
+        $citations = $message->getMetadata('citations');
+        if (!$withCitations) {
+            $this->assertNull($citations);
+            return;
+        }
+
+        $this->assertIsArray($citations);
+        $this->assertCount(2, $citations);
+        $this->assertSame('https://example.com/weather', $citations[0]->source);
+        $this->assertSame('Weather', $citations[0]->title);
+        $this->assertSame([0, 8], [$citations[0]->startIndex, $citations[0]->endIndex]);
+        $this->assertSame('file_1', $citations[1]->source);
+        $this->assertSame('forecast.pdf', $citations[1]->title);
+        $this->assertSame([9, 9], [$citations[1]->startIndex, $citations[1]->endIndex]);
+    }
+
+    public static function citationStreamCases(): array
+    {
+        return [
+            'completed with tool' => ['completed', true, true],
+            'incomplete with tool' => ['incomplete', true, true],
+            'completed without tool' => ['completed', false, true],
+            'tool without citations' => ['completed', true, false],
+        ];
     }
 
     public function test_the_final_arguments_of_the_done_event_win_over_the_deltas(): void
