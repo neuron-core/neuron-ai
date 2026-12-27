@@ -42,13 +42,24 @@ class CurlStream implements StreamInterface
     protected string $buffer = '';
     protected int $offset = 0;
     protected bool $complete = false;
+    protected ?CurlHandle $handle;
 
     public function __construct(
         protected CurlMultiHandle $multiHandle,
-        protected CurlHandle $handle,
+        CurlHandle $handle,
         protected HttpRequest $request,
         protected CurlHeaderCollector $headers,
     ) {
+        $this->handle = $handle;
+    }
+
+    /**
+     * A stream that survives until the end of the PHP request must let go of its handle
+     * before PHP destroys the share holding the connections (see CurlHttpClient::$shareHandle).
+     */
+    public function __destruct()
+    {
+        $this->close();
     }
 
     /**
@@ -158,8 +169,11 @@ class CurlStream implements StreamInterface
         $this->buffer = '';
         $this->offset = 0;
 
-        curl_multi_remove_handle($this->multiHandle, $this->handle);
-        curl_multi_close($this->multiHandle);
+        if ($this->handle instanceof CurlHandle) {
+            curl_multi_remove_handle($this->multiHandle, $this->handle);
+            curl_multi_close($this->multiHandle);
+            $this->handle = null;
+        }
     }
 
     /**

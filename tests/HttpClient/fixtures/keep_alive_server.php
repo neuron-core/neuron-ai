@@ -5,8 +5,8 @@ declare(strict_types=1);
 /*
  * An HTTP/1.1 server that keeps connections open, which PHP's built-in server never does,
  * unless the request asks to close. Every response names the connection that carried it
- * (the client's address) and echoes the `value` query parameter. It serves GET requests
- * only: a request body would be read as the next request.
+ * (the client's address), counts the connections open at that moment and echoes the `value`
+ * query parameter. It serves GET requests only: a request body would be read as the next request.
  */
 
 $server = \stream_socket_server("tcp://127.0.0.1:{$argv[1]}", $errorCode, $errorMessage);
@@ -50,7 +50,7 @@ while (true) {
 
             [$requestLine] = \explode("\r\n", $head);
             \parse_str((string) \parse_url(\explode(' ', $requestLine)[1] ?? '/', \PHP_URL_QUERY), $query);
-            $body = \json_encode(['connection' => $peer, 'value' => $query['value'] ?? null]);
+            $body = \json_encode(['connection' => $peer, 'open' => \count($connections), 'value' => $query['value'] ?? null]);
 
             \fwrite($socket, "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: " . \strlen($body) . "\r\n\r\n{$body}");
 

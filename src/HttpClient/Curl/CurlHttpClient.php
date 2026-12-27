@@ -24,7 +24,6 @@ use function curl_exec;
 use function curl_init;
 use function curl_multi_add_handle;
 use function curl_multi_init;
-use function curl_reset;
 use function curl_setopt_array;
 use function curl_share_init;
 use function curl_share_setopt;
@@ -76,21 +75,24 @@ class CurlHttpClient implements HttpClientInterface
 
     protected string $baseUri = '';
 
-    protected ?CurlHandle $handle = null;
-
+    /**
+     * Holds the connections. The client keeps no other curl handle: PHP destroys the objects
+     * that survive until the end of a request in no particular order, and a share destroyed
+     * while a handle still uses it never closes its connections.
+     */
     protected ?CurlShareHandle $shareHandle = null;
 
     /**
-     * The process that opened the connections the handles hold.
+     * The process that opened the connections the share holds.
      */
     protected ?int $connectionsProcessId = null;
 
     /**
-     * Handles inherited from a parent process, never used again (see leaveInheritedConnections()).
+     * Shares inherited from a parent process, never used again (see leaveInheritedConnections()).
      *
-     * @var array<int, array{?CurlHandle, ?CurlShareHandle}>
+     * @var array<int, ?CurlShareHandle>
      */
-    protected array $inheritedHandles = [];
+    protected array $inheritedShareHandles = [];
 
     /**
      * @var array<int, callable(HttpRequest): HttpRequest>
@@ -117,19 +119,13 @@ class CurlHttpClient implements HttpClientInterface
     public function request(HttpRequest $request): HttpResponse
     {
         $request = $this->applyRequestHooks($request);
-        $handle = $this->reusableHandle();
+        $handle = curl_init();
 
         $headers = new CurlHeaderCollector($this->redirectPolicy($request));
 
-        // The handle keeps its callback after the request, even through curl_reset(), and the
-        // redirect policy of the collector holds this client: a callback holding the collector
-        // would tie the client to its own handle in a cycle, and a released client would keep
-        // its connections open until the cycle collector runs.
-        $weakHeaders = WeakReference::create($headers);
-
         $options = $this->buildOptions($request) + [
             CURLOPT_RETURNTRANSFER => true,
-            CURLOPT_HEADERFUNCTION => static fn (CurlHandle $curlHandle, string $line): int => (int) $weakHeaders->get()?->ingestLine($line),
+            CURLOPT_HEADERFUNCTION => static fn (CurlHandle $curlHandle, string $line): int => $headers->ingestLine($line),
         ];
 
         curl_setopt_array($handle, $options);
@@ -270,24 +266,9 @@ class CurlHttpClient implements HttpClientInterface
     }
 
     /**
-     * Reuse one handle across requests so keep-alive connections survive.
-     */
-    protected function reusableHandle(): CurlHandle
-    {
-        $this->leaveInheritedConnections();
-
-        if ($this->handle instanceof CurlHandle) {
-            curl_reset($this->handle);
-            return $this->handle;
-        }
-
-        return $this->handle = curl_init();
-    }
-
-    /**
      * Connections, TLS sessions, and DNS results shared across all of this
-     * client's handles, so streamed requests reuse connections just like
-     * the reusable request() handle does.
+     * client's handles, so every request reuses connections although it
+     * runs on a handle of its own.
      */
     protected function shareHandle(): CurlShareHandle
     {
@@ -306,8 +287,8 @@ class CurlHttpClient implements HttpClientInterface
     /**
      * Connections belong to the process that opened them: a forked child writing to its
      * parent's sockets interleaves its traffic with the parent's and its siblings', and
-     * reads their responses. A new process sets the inherited handles aside and opens its
-     * own connections. The inherited handles stay referenced: destroying them would close
+     * reads their responses. A new process sets the inherited share aside and opens its
+     * own connections. The inherited shares stay referenced: destroying them would close
      * the parent's connections from the child, shutting down their TLS sessions.
      */
     protected function leaveInheritedConnections(): void
@@ -315,8 +296,7 @@ class CurlHttpClient implements HttpClientInterface
         $processId = (int) getmypid();
 
         if ($this->connectionsProcessId !== null && $this->connectionsProcessId !== $processId) {
-            $this->inheritedHandles[] = [$this->handle, $this->shareHandle];
-            $this->handle = null;
+            $this->inheritedShareHandles[] = $this->shareHandle;
             $this->shareHandle = null;
         }
 

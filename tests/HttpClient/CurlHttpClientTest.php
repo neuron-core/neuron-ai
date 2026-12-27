@@ -14,7 +14,6 @@ use NeuronAI\HttpClient\HttpResponse;
 use NeuronAI\HttpClient\StreamInterface;
 use PHPUnit\Framework\Attributes\DataProvider;
 use PHPUnit\Framework\TestCase;
-use ReflectionProperty;
 use WeakReference;
 
 use function file_put_contents;
@@ -317,8 +316,8 @@ class CurlHttpClientTest extends TestCase
     }
 
     /**
-     * The same goes for a client and the handle it reuses across buffered requests:
-     * released, it closes its connections at once.
+     * The same goes for a client after a buffered request: released, it closes its
+     * connections at once.
      */
     public function test_a_released_client_is_freed_without_the_cycle_collector(): void
     {
@@ -411,22 +410,6 @@ class CurlHttpClientTest extends TestCase
         $this->assertSame([200, '', 'application/json'], $observed);
     }
 
-    public function test_curl_handle_is_reused_across_requests(): void
-    {
-        $client = (new CurlHttpClient())->withBaseUri(static::$baseUri);
-        $handleProperty = new ReflectionProperty(CurlHttpClient::class, 'handle');
-
-        $first = $client->request(HttpRequest::get('json'));
-        $handleAfterFirst = $handleProperty->getValue($client);
-
-        $second = $client->request(HttpRequest::post('echo', ['n' => 2]));
-        $handleAfterSecond = $handleProperty->getValue($client);
-
-        $this->assertEquals(200, $first->statusCode);
-        $this->assertEquals(200, $second->statusCode);
-        $this->assertSame($handleAfterFirst, $handleAfterSecond);
-    }
-
     public function test_raw_string_body_and_its_content_type_are_sent_unchanged(): void
     {
         $body = "{\"jsonrpc\":\"2.0\"}\ncaf\u{e9}";
@@ -439,7 +422,7 @@ class CurlHttpClientTest extends TestCase
         $this->assertSame('text/plain', $echo['contentType']);
     }
 
-    public function test_reused_handle_does_not_carry_a_previous_request_over(): void
+    public function test_a_request_does_not_carry_the_previous_one_over(): void
     {
         $client = new CurlHttpClient();
         $client->request(new HttpRequest(HttpMethod::PUT, static::$baseUri . '/echo', ['X-Hook' => 'first'], ['key' => 'value']));
