@@ -30,6 +30,6 @@
     "test": "node --test test/*.test.mjs"
   },
   "dependencies": {
-    "@neuron-core/iq-stream": "^0.1.0"
+    "@neuron-core/iq-stream": "^0.1.3"
   }
 }
